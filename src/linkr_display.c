@@ -16,9 +16,11 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/display.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
 #include "board_io.h"
+#include "ext_ram.h"
 
 LOG_MODULE_REGISTER(linkr_display, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -34,16 +36,15 @@ LOG_MODULE_REGISTER(linkr_display, CONFIG_LOG_DEFAULT_LEVEL);
  */
 #define CLEAR_ROWS 4U
 
-/* Dark neutral background, RGB565 (0x1082 == #101010). */
-#define CLEAR_COLOR 0x1082U
+/* Dark workbench background, RGB565 (0x0041 == #05080D, DESIGN.md bench-bg). */
+#define CLEAR_COLOR 0x0041U
 
 static const struct device *const display_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
 
-/* Only used once at boot, so keep it out of the few KB of remaining internal
- * SRAM and place it in the PSRAM window (boards/linkr_c5_lvgl_psram.ld).
+/* Only used once at boot, so keep it out of internal SRAM and place it in
+ * .ext_ram.bss (auto-zeroed by esp_psram.c ahead of the PSRAM heap).
  */
-static uint16_t clear_buf[PANEL_WIDTH * CLEAR_ROWS]
-	__attribute__((section(".linkr_psram")));
+static uint16_t clear_buf[PANEL_WIDTH * CLEAR_ROWS] LINKR_EXT_RAM_BSS;
 
 static void panel_clear(uint16_t color)
 {
@@ -53,9 +54,10 @@ static void panel_clear(uint16_t color)
 		.height = CLEAR_ROWS,
 		.pitch = PANEL_WIDTH,
 	};
+	uint16_t wire = sys_cpu_to_be16(color);
 
 	ARRAY_FOR_EACH(clear_buf, idx) {
-		clear_buf[idx] = color;
+		clear_buf[idx] = wire;
 	}
 
 	for (uint16_t y = 0; y < PANEL_HEIGHT; y += CLEAR_ROWS) {

@@ -66,12 +66,21 @@ enum linkr_ui_field {
 	LINKR_UI_FIELD_SYSTEM,  /* up 00:12:33  heap 18K                 */
 	LINKR_UI_FIELD_DAV,     /* dav on  q 0  fail 0                   */
 	LINKR_UI_FIELD_BLE_DROP, /* peer tx drop                          */
-	LINKR_UI_FIELD_UART_DROP,/* uart rx drop                          */
 	LINKR_UI_FIELD_RESET,   /* reset cause                           */
 	LINKR_UI_FIELD_FW,      /* firmware / zephyr version             */
 	LINKR_UI_FIELD_GRID,    /* terminal grid                         */
 	LINKR_UI_FIELD_PSRAM,   /* psram free                            */
 	LINKR_UI_FIELD_COUNT
+};
+
+/** @brief Semantic text/indicator tones matching DESIGN.md. */
+enum linkr_ui_tone {
+	LINKR_UI_TONE_NORMAL = 0,
+	LINKR_UI_TONE_MUTED,
+	LINKR_UI_TONE_OK,
+	LINKR_UI_TONE_RX,
+	LINKR_UI_TONE_WARN,
+	LINKR_UI_TONE_DANGER,
 };
 
 /** @brief The three link indicators in the status title bar. */
@@ -92,12 +101,31 @@ enum linkr_ui_link {
 void linkr_ui_set_field(enum linkr_ui_field field, const char *text);
 
 /**
+ * @brief Replace one status-page field and update its semantic text colour.
+ */
+void linkr_ui_set_field_toned(enum linkr_ui_field field, const char *text,
+			      enum linkr_ui_tone tone);
+
+/**
  * @brief Set the transient feedback line under the status fields.
  *
  * Used for action results ("pairing window 58s", "baud -> 921600"). Pass an
  * empty string to clear it.
  */
 void linkr_ui_set_feedback(const char *text);
+
+/**
+ * @brief Set the feedback bar text and severity tone (border, dot and text).
+ */
+void linkr_ui_set_feedback_toned(const char *text, enum linkr_ui_tone tone);
+
+/**
+ * @brief Reflect the BLE pairing authorization window on the PAIR button.
+ *
+ * Positive values show the remaining seconds in amber; <= 0 restores the
+ * primary green "PAIR" label.
+ */
+void linkr_ui_set_pairing_countdown(int32_t remaining_ms);
 
 /** @brief Drive one link indicator; @p ok maps to "+" (up) or "-" (down). */
 void linkr_ui_set_link(enum linkr_ui_link link, bool ok);
@@ -110,6 +138,12 @@ uint8_t linkr_ui_active_page(void);
 
 /** @brief Replace the terminal page's top bar ("TERM 115200 RX12.3M follow"). */
 void linkr_ui_set_terminal_bar(const char *text);
+
+/**
+ * @brief Update the split terminal header (left grid/baud, right rate/CPU).
+ */
+void linkr_ui_set_terminal_metrics(const char *left, const char *right,
+				   enum linkr_ui_tone right_tone);
 
 /**
  * @brief Show or hide the "terminal output is unread" dot.

@@ -2090,6 +2090,9 @@ static bool handle_control_command_complete(struct bt_conn *conn,
 #if IS_ENABLED(CONFIG_LINKR_BLE_BRIDGE_BLE_NAME_FROM_MAC)
 					    "@n?|@n=<name>|@n default "
 #endif
+#if defined(CONFIG_LINKR_LCD)
+					    "@g?|@g=wide|narrow "
+#endif
 #if LINKR_UART_AUTOBAUD
 					    "@a?|@a|@a stop "
 #endif

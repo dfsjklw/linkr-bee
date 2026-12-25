@@ -1,8 +1,9 @@
 /*
  * On-panel terminal view for the Waveshare ESP32-C5-Touch-LCD-2.8.
  *
- * The bridge UART feeds a lock-protected ring from its interrupt handler. A
- * 100 ms work item drains it through a small VT100 state machine:
+ * uart_to_ble_thread feeds a mutex-protected ring in PSRAM. A 100 ms work item
+ * on a dedicated preemptible queue drains it through a VT100/ANSI state
+ * machine and draws into the terminal canvas while that page is visible:
  *
  *   - ESC [ ... m  SGR sequences are translated into a 16-colour palette
  *     index (bold promotes 30-37 to the bright variants, so `ESC[01;34m`
@@ -31,6 +32,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ext_ram.h"
 #include "linkr_terminal.h"
 
 #include "linkr_ui.h"
@@ -41,9 +43,11 @@ LOG_MODULE_REGISTER(linkr_terminal, CONFIG_LOG_DEFAULT_LEVEL);
 
 /* 32 KB: a full-screen btop frame at 1.5 Mbaud can be tens of kilobytes, and
  * btop sustains ~66 KB/s, so a 4 KB ring (27 ms) drops most of a frame and
- * garbles the layout. 32 KB covers ~480 ms at that rate.
+ * garbles the layout. 32 KB covers ~480 ms at that rate. Must stay a power
+ * of two for the index mask below.
  */
 #define FEED_RING_SIZE  32768U
+#define FEED_RING_MASK  (FEED_RING_SIZE - 1U)
 #define FLUSH_PERIOD_MS 100U
 
 /* Log at most one overflow summary per 10 s: a saturated link drops
@@ -74,20 +78,19 @@ enum parse_state {
 	PARSE_CHARSET,
 };
 
-static uint8_t feed_ring[FEED_RING_SIZE];
+static uint8_t feed_ring[FEED_RING_SIZE] LINKR_EXT_RAM_BSS;
 static size_t feed_head;
 static size_t feed_tail;
-static struct k_spinlock feed_lock;
+static K_MUTEX_DEFINE(feed_lock);
 static atomic_t flush_pending;
+static atomic_t render_dirty;
 
-/* Bytes discarded because the ring was full. Reported from flush_handler(),
- * which is the only place that may log (the producer runs in the UART ISR).
- */
+/* Bytes discarded because the ring was full. Reported from flush_handler(). */
 static atomic_t feed_dropped;
 static int64_t drop_report_at;
 
 /* Output the operator has not seen yet: this drives the unread dot on the
- * status page. Written from the UART ISR, cleared by the UI.
+ * status page. Written from uart_to_ble_thread, cleared by the UI.
  */
 static atomic_t unread;
 
@@ -101,21 +104,20 @@ static struct k_work_delayable flush_work;
 K_THREAD_STACK_DEFINE(term_work_stack, 4096);
 static struct k_work_q term_work_q;
 
-/* Scrollback lives in PSRAM: 48 lines do not fit in internal SRAM next to the
- * BLE/WiFi stacks. boards/linkr_c5_lvgl_psram.ld places .linkr_psram in the
- * same window as the LVGL buffers.
+/* Terminal buffers live in PSRAM (.ext_ram.bss, auto-zeroed by esp_psram.c
+ * ahead of the shared multi heap).
  */
-static char rows[TERM_ROWS_MAX][TERM_COLS_MAX + 1U]
-	__attribute__((section(".linkr_psram")));
+static char rows[TERM_ROWS_MAX][TERM_COLS_MAX + 1U] LINKR_EXT_RAM_BSS;
 static uint8_t term_cols = LINKR_TERM_COLS_NARROW;
 static uint8_t term_rows = LINKR_TERM_ROWS_NARROW;
+static atomic_t term_wide_flag;
 /* Per-cell colour planes, indexed row * TERM_COLS_MAX + col. bg 0xFF means
  * "no background", which the canvas leaves as the panel colour.
  */
 #define CELL_COUNT ((size_t)TERM_ROWS_MAX * TERM_COLS_MAX)
 #define CELL_AT(row, col) ((size_t)(row) * TERM_COLS_MAX + (size_t)(col))
-static uint8_t cell_fg[CELL_COUNT] __attribute__((section(".linkr_psram")));
-static uint8_t cell_bg[CELL_COUNT] __attribute__((section(".linkr_psram")));
+static uint8_t cell_fg[CELL_COUNT] LINKR_EXT_RAM_BSS;
+static uint8_t cell_bg[CELL_COUNT] LINKR_EXT_RAM_BSS;
 
 static uint8_t cursor_row;
 static uint8_t cursor_col;
@@ -125,7 +127,7 @@ static bool bold;
 static bool reverse;
 
 static enum parse_state state = PARSE_TEXT;
-static char csi[24];
+static char csi[64];
 static size_t csi_len;
 static uint8_t osc_len;
 static uint32_t utf8_cp;
@@ -152,10 +154,9 @@ static uint8_t alt_cursor_row;
 static uint8_t alt_cursor_col;
 static uint8_t alt_scroll_top;
 static uint8_t alt_scroll_bottom;
-static char alt_rows[TERM_ROWS_MAX][TERM_COLS_MAX + 1U]
-	__attribute__((section(".linkr_psram")));
-static uint8_t alt_cell_fg[CELL_COUNT] __attribute__((section(".linkr_psram")));
-static uint8_t alt_cell_bg[CELL_COUNT] __attribute__((section(".linkr_psram")));
+static char alt_rows[TERM_ROWS_MAX][TERM_COLS_MAX + 1U] LINKR_EXT_RAM_BSS;
+static uint8_t alt_cell_fg[CELL_COUNT] LINKR_EXT_RAM_BSS;
+static uint8_t alt_cell_bg[CELL_COUNT] LINKR_EXT_RAM_BSS;
 
 /* Set by the producer when it had to discard bytes. The parsed stream is no
  * longer contiguous, so flush_handler() resets the state machine before the
@@ -165,15 +166,27 @@ static atomic_t feed_resync;
 
 static size_t ring_pop(uint8_t *out, size_t max)
 {
-	k_spinlock_key_t key = k_spin_lock(&feed_lock);
-	size_t count = 0U;
+	size_t used;
+	size_t count;
 
-	while (count < max && feed_tail != feed_head) {
-		out[count++] = feed_ring[feed_tail];
-		feed_tail = (feed_tail + 1U) % FEED_RING_SIZE;
+	k_mutex_lock(&feed_lock, K_FOREVER);
+	used = (feed_head - feed_tail) & FEED_RING_MASK;
+	count = (used < max) ? used : max;
+
+	if (count > 0U) {
+		size_t first = FEED_RING_SIZE - feed_tail;
+
+		if (first > count) {
+			first = count;
+		}
+		memcpy(out, &feed_ring[feed_tail], first);
+		if (count > first) {
+			memcpy(out + first, &feed_ring[0], count - first);
+		}
+		feed_tail = (feed_tail + count) & FEED_RING_MASK;
 	}
 
-	k_spin_unlock(&feed_lock, key);
+	k_mutex_unlock(&feed_lock);
 	return count;
 }
 
@@ -265,6 +278,8 @@ static void view_clear(void)
 	use_g1 = false;
 	autowrap = true;
 	alt_screen = false;
+	utf8_len = 0U;
+	utf8_cp = 0U;
 	clear_cells();
 	cursor_row = 0U;
 	cursor_col = 0U;
@@ -317,20 +332,16 @@ static void scroll_down_region(uint8_t count)
 	}
 }
 
-static void newline(void)
+static void linefeed(bool reset_col)
 {
-	cursor_col = 0U;
-	/* Start every line in the default colour. */
-	current_color = ANSI_DEFAULT_COLOR;
-	current_bg = 0xFFU;
-	bold = false;
-	reverse = false;
+	if (reset_col) {
+		cursor_col = 0U;
+	}
 
 	if (cursor_row == scroll_bottom) {
 		scroll_region(scroll_top, scroll_bottom, 1U);
 	} else if ((uint8_t)(cursor_row + 1U) < term_rows) {
 		cursor_row++;
-		row_clear(cursor_row);
 	}
 }
 
@@ -344,6 +355,19 @@ static void cursor_clamp(void)
 	}
 }
 
+static uint8_t clamp_u8(unsigned value, uint8_t max_value)
+{
+	return value > (unsigned)max_value ? max_value : (uint8_t)value;
+}
+
+static uint8_t clamp_add_u8(uint8_t current, unsigned delta, uint8_t max_value)
+{
+	if (delta >= (unsigned)(max_value - current)) {
+		return max_value;
+	}
+	return (uint8_t)(current + delta);
+}
+
 static void put_char(char c)
 {
 	if (cursor_col >= term_cols) {
@@ -351,7 +375,7 @@ static void put_char(char c)
 		 * write exactly to the last column; wrapping there would scroll
 		 * the screen and corrupt the frame. */
 		if (autowrap) {
-			newline();
+			linefeed(true);
 		} else {
 			cursor_col = (uint8_t)(term_cols - 1U);
 		}
@@ -637,7 +661,9 @@ static void handle_sgr(const char *params)
 
 	if (*p == '\0') {
 		current_color = ANSI_DEFAULT_COLOR;
+		current_bg = 0xFFU;
 		bold = false;
+		reverse = false;
 		return;
 	}
 
@@ -723,26 +749,32 @@ static void handle_sgr(const char *params)
 static void handle_private_mode(const char *params, bool set)
 {
 	const char *p = params;
-	unsigned mode;
 
 	if (*p != '?') {
 		return;
 	}
 	p++;
-	mode = parse_uint(&p);
 
-	if (mode == 7U) {
-		autowrap = set;
-		return;
-	}
-	if (mode == 1049U) {
-		if (set) {
-			enter_alt_screen();
+	while (*p != '\0') {
+		unsigned mode = parse_uint(&p);
+
+		if (mode == 7U) {
+			autowrap = set;
+		} else if (mode == 47U || mode == 1047U || mode == 1049U) {
+			if (set) {
+				enter_alt_screen();
+			} else {
+				leave_alt_screen();
+			}
+		}
+
+		if (*p == ';') {
+			p++;
 		} else {
-			leave_alt_screen();
+			break;
 		}
 	}
-	/* 25 (cursor), 7 (wrap), 2004 (bracketed paste) are ignored. */
+	/* 25 (cursor), 2004 (bracketed paste) are ignored. */
 }
 
 /* Handle "ESC [ <params> <final>". */
@@ -765,32 +797,41 @@ static void handle_csi(const char *params, char final)
 		cursor_col = (uint8_t)(col > term_cols ? term_cols - 1U : col - 1U);
 		break;
 	}
-	case 'A':
-		cursor_row = (uint8_t)(cursor_row > csi_value(&args, 0U, 1U) ?
-					cursor_row - csi_value(&args, 0U, 1U) : 0U);
+	case 'A': {
+		unsigned delta = csi_value(&args, 0U, 1U);
+
+		cursor_row = (delta >= (unsigned)cursor_row) ? 0U :
+			     (uint8_t)(cursor_row - delta);
 		break;
+	}
 	case 'B':
-		cursor_row = (uint8_t)(cursor_row + csi_value(&args, 0U, 1U));
-		cursor_clamp();
+		cursor_row = clamp_add_u8(cursor_row, csi_value(&args, 0U, 1U),
+					  (uint8_t)(term_rows - 1U));
 		break;
 	case 'C':
-		cursor_col = (uint8_t)(cursor_col + csi_value(&args, 0U, 1U));
-		cursor_clamp();
+		cursor_col = clamp_add_u8(cursor_col, csi_value(&args, 0U, 1U),
+					  (uint8_t)(term_cols - 1U));
 		break;
-	case 'D':
-		cursor_col = (uint8_t)(cursor_col > csi_value(&args, 0U, 1U) ?
-					cursor_col - csi_value(&args, 0U, 1U) : 0U);
+	case 'D': {
+		unsigned delta = csi_value(&args, 0U, 1U);
+
+		cursor_col = (delta >= (unsigned)cursor_col) ? 0U :
+			     (uint8_t)(cursor_col - delta);
 		break;
+	}
 	case 'E':
-		cursor_row = (uint8_t)(cursor_row + csi_value(&args, 0U, 1U));
-		cursor_col = 0U;
-		cursor_clamp();
-		break;
-	case 'F':
-		cursor_row = (uint8_t)(cursor_row > csi_value(&args, 0U, 1U) ?
-					cursor_row - csi_value(&args, 0U, 1U) : 0U);
+		cursor_row = clamp_add_u8(cursor_row, csi_value(&args, 0U, 1U),
+					  (uint8_t)(term_rows - 1U));
 		cursor_col = 0U;
 		break;
+	case 'F': {
+		unsigned delta = csi_value(&args, 0U, 1U);
+
+		cursor_row = (delta >= (unsigned)cursor_row) ? 0U :
+			     (uint8_t)(cursor_row - delta);
+		cursor_col = 0U;
+		break;
+	}
 	case 'G':
 		cursor_col = (uint8_t)(csi_value(&args, 0U, 1U) > term_cols ?
 					term_cols - 1U : csi_value(&args, 0U, 1U) - 1U);
@@ -806,27 +847,28 @@ static void handle_csi(const char *params, char final)
 		erase_line((uint8_t)(args.n > 0U ? args.v[0] : 0U));
 		break;
 	case 'L':
-		insert_lines((uint8_t)csi_value(&args, 0U, 1U));
+		insert_lines(clamp_u8(csi_value(&args, 0U, 1U), term_rows));
 		break;
 	case 'M':
-		delete_lines((uint8_t)csi_value(&args, 0U, 1U));
+		delete_lines(clamp_u8(csi_value(&args, 0U, 1U), term_rows));
 		break;
 	case 'P':
-		delete_chars((uint8_t)csi_value(&args, 0U, 1U));
+		delete_chars(clamp_u8(csi_value(&args, 0U, 1U), term_cols));
 		break;
 	case '@':
-		insert_chars((uint8_t)csi_value(&args, 0U, 1U));
+		insert_chars(clamp_u8(csi_value(&args, 0U, 1U), term_cols));
 		break;
 	case 'X':
 		erase_cells(cursor_row, cursor_col,
-			    (uint8_t)(cursor_col + csi_value(&args, 0U, 1U)));
+			    clamp_add_u8(cursor_col, csi_value(&args, 0U, 1U),
+					 term_cols));
 		break;
 	case 'S':
 		scroll_region(scroll_top, scroll_bottom,
-			      (uint8_t)csi_value(&args, 0U, 1U));
+			      clamp_u8(csi_value(&args, 0U, 1U), term_rows));
 		break;
 	case 'T':
-		scroll_down_region((uint8_t)csi_value(&args, 0U, 1U));
+		scroll_down_region(clamp_u8(csi_value(&args, 0U, 1U), term_rows));
 		break;
 	case 'r': {
 		unsigned top = csi_value(&args, 0U, 1U);
@@ -958,18 +1000,26 @@ static void term_put(char c)
 	switch (state) {
 	case PARSE_TEXT:
 		if (c == 0x1B) {
+			utf8_len = 0U;
+			utf8_cp = 0U;
 			state = PARSE_ESC;
 			return;
 		}
 		if (c == '\r') {
+			utf8_len = 0U;
+			utf8_cp = 0U;
 			cursor_col = 0U;
 			return;
 		}
 		if (c == '\n') {
-			newline();
+			utf8_len = 0U;
+			utf8_cp = 0U;
+			linefeed(!alt_screen);
 			return;
 		}
 		if (c == '\b') {
+			utf8_len = 0U;
+			utf8_cp = 0U;
 			if (cursor_col > 0U) {
 				cursor_col--;
 			}
@@ -978,19 +1028,27 @@ static void term_put(char c)
 		if (c == '\t') {
 			uint8_t next = (uint8_t)((cursor_col + 8U) & ~7U);
 
+			utf8_len = 0U;
+			utf8_cp = 0U;
 			while (cursor_col < next && cursor_col < term_cols) {
 				put_char(' ');
 			}
 			return;
 		}
 		if (c == 0x07) {
+			utf8_len = 0U;
+			utf8_cp = 0U;
 			return; /* bell */
 		}
 		if (c == 0x0E) {
+			utf8_len = 0U;
+			utf8_cp = 0U;
 			use_g1 = true; /* SO */
 			return;
 		}
 		if (c == 0x0F) {
+			utf8_len = 0U;
+			utf8_cp = 0U;
 			use_g1 = false; /* SI */
 			return;
 		}
@@ -1064,6 +1122,10 @@ static void term_put(char c)
 		return;
 
 	case PARSE_CSI:
+		if (c == 0x1B) {
+			state = PARSE_ESC;
+			return;
+		}
 		if (c >= 0x40 && c <= 0x7E) {
 			csi[csi_len] = '\0';
 			handle_csi(csi, c);
@@ -1101,10 +1163,7 @@ static void term_put(char c)
 	}
 }
 
-/*
- * Report loss at most once per DROP_REPORT_MS. Only flush_handler() calls
- * this: the producer runs in the UART ISR and must not log.
- */
+/* Report loss at most once per DROP_REPORT_MS from flush_handler(). */
 static void report_drops(void)
 {
 	int64_t now = k_uptime_get();
@@ -1121,7 +1180,7 @@ static void report_drops(void)
 
 static void flush_handler(struct k_work *work)
 {
-	uint8_t chunk[32];
+	uint8_t chunk[256];
 	size_t count;
 	bool any = false;
 
@@ -1136,6 +1195,8 @@ static void flush_handler(struct k_work *work)
 		state = PARSE_TEXT;
 		csi_len = 0U;
 		osc_len = 0U;
+		utf8_len = 0U;
+		utf8_cp = 0U;
 	}
 
 	/* Clear the pending flag *before* draining. A byte that arrives while
@@ -1155,11 +1216,7 @@ static void flush_handler(struct k_work *work)
 	}
 
 	if (any) {
-		/* The canvas is redrawn as one image, so a whole frame costs a
-		 * single LVGL transaction.
-		 */
-		linkr_ui_terminal_render(term_rows, term_cols, &rows[0][0],
-					 TERM_COLS_MAX + 1U, cell_fg, cell_bg);
+		atomic_set(&render_dirty, 1);
 
 		/* The UI decides whether the dot is worth showing (it is not,
 		 * while the terminal page is on screen); it also keeps the
@@ -1170,42 +1227,68 @@ static void flush_handler(struct k_work *work)
 		}
 	}
 
+	/* Skip the 142 KB PSRAM canvas redraw while the terminal page is hidden;
+	 * linkr_terminal_request_redraw() flushes the buffered grid on entry.
+	 */
+	if (linkr_ui_active_page() == LINKR_UI_PAGE_TERMINAL &&
+	    atomic_cas(&render_dirty, 1, 0)) {
+		/* The canvas is redrawn as one image, so a whole frame costs a
+		 * single LVGL transaction.
+		 */
+		linkr_ui_terminal_render(term_rows, term_cols, &rows[0][0],
+					 TERM_COLS_MAX + 1U, cell_fg, cell_bg);
+	}
+
 	report_drops();
 }
 
 void linkr_terminal_feed(const uint8_t *data, size_t len)
 {
-	k_spinlock_key_t key;
+	const size_t cap = FEED_RING_SIZE - 1U;
+	size_t used;
+	size_t first;
 
 	if (data == NULL || len == 0U) {
 		return;
 	}
 
-	key = k_spin_lock(&feed_lock);
-	for (size_t i = 0U; i < len; i++) {
-		size_t next = (feed_head + 1U) % FEED_RING_SIZE;
+	k_mutex_lock(&feed_lock, K_FOREVER);
+	used = (feed_head - feed_tail) & FEED_RING_MASK;
 
-		if (next == feed_tail) {
-			/* Full: make room by discarding the oldest byte, not the
-			 * one being written. A tail view must keep what the
-			 * target printed last; dropping the newest bytes left
-			 * the panel a few lines behind every burst, and at
-			 * 115200 baud a single 100 ms window is already more
-			 * than twice the old ring.
-			 */
-			feed_tail = (feed_tail + 1U) % FEED_RING_SIZE;
-			atomic_inc(&feed_dropped);
-			/* The retained window may now start mid-sequence. */
+	if (len >= cap) {
+		/* Keep only the newest `cap` bytes from this write. */
+		size_t skip = len - cap;
+		size_t total_drop = used + skip;
+
+		data += skip;
+		len = cap;
+		if (total_drop > 0U) {
+			atomic_add(&feed_dropped, (atomic_val_t)total_drop);
 			atomic_set(&feed_resync, 1);
 		}
-		feed_ring[feed_head] = data[i];
-		feed_head = next;
-	}
-	k_spin_unlock(&feed_lock, key);
+		feed_tail = 0U;
+		feed_head = 0U;
+	} else if (used + len > cap) {
+		/* Full: discard the oldest bytes so a live tail always ends at
+		 * the newest output. */
+		size_t drop = (used + len) - cap;
 
-	/* One atomic store from the ISR; the status page reads it through
-	 * linkr_terminal_unread() long after this handler returned.
-	 */
+		feed_tail = (feed_tail + drop) & FEED_RING_MASK;
+		atomic_add(&feed_dropped, (atomic_val_t)drop);
+		atomic_set(&feed_resync, 1);
+	}
+
+	first = FEED_RING_SIZE - feed_head;
+	if (first > len) {
+		first = len;
+	}
+	memcpy(&feed_ring[feed_head], data, first);
+	if (len > first) {
+		memcpy(&feed_ring[0], data + first, len - first);
+	}
+	feed_head = (feed_head + len) & FEED_RING_MASK;
+	k_mutex_unlock(&feed_lock);
+
 	atomic_set(&unread, 1);
 
 	if (atomic_cas(&flush_pending, 0, 1)) {
@@ -1224,11 +1307,10 @@ void linkr_terminal_unread_clear(void)
 	atomic_clear(&unread);
 }
 
-/* Push every row, ignoring the dirty flags: a geometry switch changes how
- * all of them are laid out.
- */
+/* Push every row: a geometry switch changes how all of them are laid out. */
 static void push_all_rows(void)
 {
+	atomic_clear(&render_dirty);
 	linkr_ui_terminal_render(term_rows, term_cols, &rows[0][0],
 				 TERM_COLS_MAX + 1U, cell_fg, cell_bg);
 }
@@ -1244,6 +1326,7 @@ void linkr_terminal_set_wide(bool wide)
 
 	term_cols = cols;
 	term_rows = row_count;
+	atomic_set(&term_wide_flag, wide ? 1 : 0);
 	LOG_INF("LCD grid -> %ux%u", term_cols, term_rows);
 
 	/* The two views have a different row count and font; a mixed-mode
@@ -1251,22 +1334,37 @@ void linkr_terminal_set_wide(bool wide)
 	view_clear();
 
 	linkr_ui_terminal_set_geometry(wide);
-	push_all_rows();
+	if (linkr_ui_active_page() == LINKR_UI_PAGE_TERMINAL) {
+		push_all_rows();
+	} else {
+		atomic_set(&render_dirty, 1);
+	}
 }
 
 bool linkr_terminal_wide(void)
 {
-	return term_cols == LINKR_TERM_COLS_WIDE;
+	return atomic_get(&term_wide_flag) != 0;
 }
 
 uint8_t linkr_terminal_cols(void)
 {
-	return term_cols;
+	return linkr_terminal_wide() ? LINKR_TERM_COLS_WIDE : LINKR_TERM_COLS_NARROW;
 }
 
 uint8_t linkr_terminal_rows(void)
 {
-	return term_rows;
+	return linkr_terminal_wide() ? LINKR_TERM_ROWS_WIDE : LINKR_TERM_ROWS_NARROW;
+}
+
+struct k_work_q *linkr_terminal_workqueue(void)
+{
+	return &term_work_q;
+}
+
+void linkr_terminal_request_redraw(void)
+{
+	atomic_set(&render_dirty, 1);
+	(void)k_work_reschedule_for_queue(&term_work_q, &flush_work, K_NO_WAIT);
 }
 
 static int linkr_terminal_init(void)
@@ -1322,6 +1420,15 @@ uint8_t linkr_terminal_cols(void)
 uint8_t linkr_terminal_rows(void)
 {
 	return LINKR_TERM_ROWS_NARROW;
+}
+
+struct k_work_q *linkr_terminal_workqueue(void)
+{
+	return NULL;
+}
+
+void linkr_terminal_request_redraw(void)
+{
 }
 
 #endif /* CONFIG_LINKR_LCD && CONFIG_LVGL */

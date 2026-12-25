@@ -97,16 +97,15 @@ region `sram0_0_seg' overflowed by 17392 bytes
 （见第 7 节），而线程栈、LVGL 全局状态和 WiFi/BT 系统堆按 Zephyr/ESP32 的约束
 必须留在内部 SRAM。迁移无解，因此**本板关闭 WiFi**（见下方"WiFi 关闭"）。
 
-关闭 WiFi 后的实测（`build/c5-waveshare-merge`）：
+修复后的实测（`build/c5-waveshare-verify`）：
 
 ```
-FLASH          990,208 B / 8,388,352 B   11.80%
-sram0_0_seg    271,488 B / 378,384 B     71.75%   ← 余量 106,896 B
-irom0_0_seg    659,584 B / 8 MB
-drom0_0_seg    775 KB    / 8 MB
-ext_dram_seg 5,054,256 B / 32 MB         15.06%   ← PSRAM 已生效
-.lvgl_psram    133,936 B                          ← LVGL 对象堆 128 KB + 终端行缓冲
-.ext_ram.bss     7,984 B                          ← 上游的 .ext_ram.bss 机制
+FLASH          992,768 B / 8,388,352 B   11.84%
+sram0_0_seg    279,936 B / 378,384 B     73.98%   ← 余量 98,448 B（已将 32 KB feed_ring 迁入 PSRAM）
+irom0_0_seg    669,440 B / 8 MB           7.98%
+drom0_0_seg    796,160 B / 8 MB           9.49%
+ext_dram_seg 5,386,736 B / 32 MB         16.05%   ← PSRAM 已生效
+.ext_ram.bss   340,464 B                          ← 面板缓冲（feed_ring/行缓冲/canvas/clear_buf）+ LVGL 堆 128 KB + 上游缓冲
 ```
 
 > 渲染缓冲（VDB）在**内部 SRAM**，LVGL 对象堆（128 KB）在 PSRAM。两者分开是
@@ -134,43 +133,31 @@ CI 的面板 job 会断言这一点。影响范围：
 （否则 board conf 不允许赋值）。共享的 C5 DevKitC 配置仍然开启 WiFi，
 只有面板构建关。
 
-### 4.1 PSRAM 布局（关键约束）
+### 4.1 PSRAM 布局（Zephyr 4.5 原生 `.ext_ram.bss`）
 
-ESP32-C5 的链接脚本把 `.ext_ram.dummy`（XIP 窗口占位）与 `.ext_ram.bss` 都放在
-映射起点，而 `shared_multi_heap` 也把堆注册在同一个起点，因此**静态段与堆会重叠**。
-应用层用 `Kconfig` 的 `SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` 默认值把
-`.ext_ram.bss` 排除出共享堆（CMake 里有 `FATAL_ERROR` 兜底）；又因为 C5 的
-`default.ld` 不调用 `LINKER_DT_REGIONS()`，`zephyr,memory-region` 无法用来放置
-LVGL 的缓冲。
+Zephyr 4.5 的 `soc/espressif/esp32c5/default.ld` 已原生把 `.ext_ram.bss*`
+（`LINKR_EXT_RAM_BSS`）、`.lvgl_buf*` 与 `.lvgl_heap*` 全部收集在
+`_ext_ram_bss_start.._ext_ram_bss_end` 内，紧接在 `_ext_ram_heap_start` 之前。
+`esp_psram.c` 在启动时自动清零整个 `.ext_ram.bss` 区间，并将 `shared_multi_heap`
+严格限制在 `_ext_ram_heap_start.._ext_ram_heap_end`（不再与静态段重叠），
+同时由链接脚本断言 `(_ext_ram_end - _ext_ram_start) <= CONFIG_ESP_SPIRAM_SIZE`。
 
-所以 LVGL 的渲染缓冲与对象堆由 `boards/linkr_c5_lvgl_psram.ld` 固定到
-`0x42700000`（远超链接脚本预留的 4 MB 堆段末尾 `0x424D1F30`），并附带链接期
-`ASSERT`，代码增长到会重叠时直接链接失败而不是静默跑飞：
+因此不再需要早期手工固定地址的 `boards/linkr_c5_lvgl_psram.ld`（已删除）：
 
 ```
-0x420D0000  ┌──────────────────────────┐
-            │ .ext_ram.dummy ~832 KB   │  ← XIP 占位
-0x420D1F30  ├──────────────────────────┤
-            │ .ext_ram.bss 7,984 B     │  ← 启动时清零，堆从其后开始
-            │ shared multi heap 4 MB   │  ← 链接期预留；运行时注册的是整块映射区
-0x424D1F30  ├──────────────────────────┤
-            │ 余量 ~2.2 MB             │
-0x42700000  ├──────────────────────────┤
-            │ .lvgl_heap 128 KB        │
-            │ .linkr_psram ~160 KB     │  ← 终端行 + canvas 142,560 B
-0x42746310  └──────────────────────────┘
+0x42000000  ┌──────────────────────────┐
+            │ .ext_ram.dummy           │  ← XIP 窗口占位
+0x420d0000  ├──────────────────────────┤
+            │ .ext_ram.bss 209,392 B   │  ← 上游缓冲 + clear_buf + feed_ring + 行缓冲 + canvas
+            │ .lvgl_heap   131,072 B   │  ← LVGL 对象堆（128 KB）
+0x421231f0  ├──────────────────────────┤
+            │ shared multi heap 4 MB   │  ← _ext_ram_heap_start.._ext_ram_heap_end
+0x425231f0  └──────────────────────────┘
 ```
-
-> 运行时 `esp_psram_smh_init()` 注册的共享堆是整块映射区（启动日志：
-> `PSRAM shared heap 0x420d1f30+0x7fe0d0`），因此它在地址空间上和
-> `0x42700000` 的 LVGL 窗口重叠。当前没有任何代码从
-> `shared_multi_heap` 分配（WiFi 的 `ESP_WIFI_HEAP_SPIRAM` 路径没启用，
-> video 驱动也没启用），所以不会实际占用；一旦有人启用这两者，必须先把
-> LVGL 窗口上移并重新验算。
 
 > `uart_rx_storage` 不能迁 PSRAM：它由 UART ISR 写入，放 PSRAM 后立刻溢出并丢
-> 数据（实测启动即报 `Dropped N UART RX bytes`）。`ble_to_uart_storage`
-> 已经通过上游的 `.ext_ram.bss` 机制放在 PSRAM。
+> 数据（实测启动即报 `Dropped N UART RX bytes`）。`ble_to_uart_storage` 与面板
+> 缓冲（含 32 KB `feed_ring`）均通过 `LINKR_EXT_RAM_BSS` 放在 `.ext_ram.bss`。
 
 ## 5. 初始化顺序（必须保持）
 
@@ -318,9 +305,13 @@ SPI 传输，切页结束时打印 `page X->Y ... | render ... | N fps`）。**�
 `CONFIG_LINKR_BLE_BRIDGE_WIFI=n` 时 NETWORK 卡片和顶栏的 `WIFI`/`LAN` 指示都
 不创建，剩下的两张卡片各显示 5 行：
 
-- `UART / TRAFFIC`：UART 配置、流量、缓冲、**BLE TX 丢包**、**UART RX 丢包**；
-- `SYSTEM`：uptime、**复位原因**、**固件/Zephyr 版本**、**终端网格**、
-  **PSRAM 空闲/总量**。
+- `BLE / UART`：BLE 状态与绑定计数（`hN/8`）、UART 配置、流量、缓冲、**BLE TX 丢包**；
+- `SYSTEM`：uptime 与堆余量、**复位原因**、**固件/Zephyr 版本**、**终端网格**、
+  **PSRAM 可用/总量**。
+
+LVGL 工作队列优先级固定为 `CONFIG_LV_Z_LVGL_WORKQUEUE_PRIORITY=10`，
+低于 BT 控制器（2）、BT 驱动 RX（6）、UART RX/TX 与 BT HCI TX（7）及
+终端/刷屏队列（8），避免 350–600 ms 的软件渲染饿死串口与蓝牙线程。
 
 WiFi/WebLAN 可用的构建保持原来的三张卡片和 `BLE+ WIFI+ LAN+` 三态指示。
 底部按钮固定为 `PAIR`（配对授权窗口）、`BAUD`（115200/921600/460800 循环）、
@@ -328,13 +319,21 @@ WiFi/WebLAN 可用的构建保持原来的三张卡片和 `BLE+ WIFI+ LAN+` 三�
 
 ### UI 字体与排版
 
-- 标题/状态/详情用 **Consolas 14**（4 bpp 抗锯齿等宽），终端区用 **Consolas 10**
-  （2 bpp，11 px 行高、12 px 行距）。两个字面都由 `lv_font_conv` 生成并随源码提交
-  （`src/fonts/lv_font_consola_14.c`、`src/fonts/lv_font_consola_10.c`），
-  生成命令见 `src/linkr_ui.c` 注释。
+- 配色与排版对齐 [DESIGN.md](../DESIGN.md) 的深色工作台规范：背景/终端画布
+  `#05080d`、卡片/顶栏 `#111822`、次要按钮/状态胶囊 `#18212e`、反馈条 `#1c2330`、
+  描边 `#242d3d`/`#33405a`、唯一强调色信号绿 `#3fc88a`/`#5fe0a6`；语义色仅用于
+  RX 蓝 `#6aa6f5`、告警琥珀 `#f0b45e` 与错误红 `#ef6a68`。
+- 状态页使用 LVGL 内置 **Montserrat 14**（品牌标题与底部按钮）+ **Montserrat 12**
+  （双列键值卡片、状态胶囊、反馈条与终端顶栏）；终端画布窄屏使用 **Consolas 10**
+  （`src/fonts/lv_font_consola_10.c`），宽屏使用 **Tom Thumb 3×5**
+  （`src/fonts/lv_font_terminal_3x5.c`）。
+  未引用的 `lv_font_consola_7.c` 与 `lv_font_consola_14.c` 已移除。
+- 状态页顶部为 `Linkr Bee` + 带 LED 圆点的状态胶囊 + 蓝色未读点；卡片内带信号绿
+  圆点标题与 1 px 分隔线，右值按语义着色且在文本未变化时跳过重绘；`PAIR` 为主操作
+  绿色按钮，打开配对窗口期间切换为琥珀色倒计时。
 - 终端区为 **24 行**（窄，38 列）或 **49 行**（宽，80 列），卡片内
   `y=20..308` / `y=0..294`。UI 侧是一块 **240×297 RGB565 canvas**（缓冲按最大网格分配）
-  （`.linkr_psram`，142,560 B），逐单元格绘制背景矩形 + 字形，不再用逐行
+  （`LINKR_EXT_RAM_BSS`，142,560 B），逐单元格绘制背景矩形 + 字形，不再用逐行
   label，因此全屏程序的前景/背景色能逐格还原；`linkr_terminal.c` 在缓冲区
   写满时自己把文本上移一行，不需要触摸滚动，也没有滚动历史。
 - **两种网格**：

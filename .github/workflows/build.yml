@@ -345,8 +345,6 @@ jobs:
         run: |
           set -euo pipefail
           config="${GITHUB_WORKSPACE}/app/build/zephyr/.config"
-          grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WIFI=y' "${config}"
-          grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WIFI_OPERATION_TIMEOUT_MS=30000' "${config}"
           grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WATCHDOG=y' "${config}"
           grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WATCHDOG_TIMEOUT_MS=60000' "${config}"
           grep -qx 'CONFIG_WATCHDOG=y' "${config}"
@@ -357,23 +355,27 @@ jobs:
           grep -qx 'CONFIG_TASK_WDT_MIN_TIMEOUT=5000' "${config}"
           grep -qx 'CONFIG_TASK_WDT_HW_FALLBACK_DELAY=5000' "${config}"
           grep -qx '# CONFIG_TASK_WDT_DUMMY is not set' "${config}"
-          if grep -qx 'CONFIG_SOC_SERIES_ESP32=y' "${config}"; then
-            grep -qx '# CONFIG_LINKR_BLE_BRIDGE_WEBDAV is not set' "${config}"
-          else
-            grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WEBDAV=y' "${config}"
-          fi
-          grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WS_BRIDGE=y' "${config}"
           grep -qx 'CONFIG_LINKR_BLE_BRIDGE_UART_RX_DROP_NO_CONN=y' "${config}"
-          grep -qx 'CONFIG_WIFI=y' "${config}"
-          grep -qx 'CONFIG_NETWORKING=y' "${config}"
-          grep -qx '# CONFIG_WIFI_STA_AUTO_DHCPV4 is not set' "${config}"
-          grep -qx 'CONFIG_NET_TCP=y' "${config}"
-          grep -qx '# CONFIG_NET_IPV6 is not set' "${config}"
-          grep -qx 'CONFIG_HTTP_SERVER=y' "${config}"
-          grep -qx 'CONFIG_HTTP_SERVER_VERSION_1=y' "${config}"
-          grep -qx '# CONFIG_HTTP_SERVER_VERSION_2 is not set' "${config}"
-          grep -qx 'CONFIG_HTTP_SERVER_WEBSOCKET=y' "${config}"
-          grep -qx 'CONFIG_ZVFS_EVENTFD_MAX=2' "${config}"
+          if ! grep -qx 'CONFIG_LINKR_LCD=y' "${config}"; then
+            grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WIFI=y' "${config}"
+            grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WIFI_OPERATION_TIMEOUT_MS=30000' "${config}"
+            if grep -qx 'CONFIG_SOC_SERIES_ESP32=y' "${config}"; then
+              grep -qx '# CONFIG_LINKR_BLE_BRIDGE_WEBDAV is not set' "${config}"
+            else
+              grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WEBDAV=y' "${config}"
+            fi
+            grep -qx 'CONFIG_LINKR_BLE_BRIDGE_WS_BRIDGE=y' "${config}"
+            grep -qx 'CONFIG_WIFI=y' "${config}"
+            grep -qx 'CONFIG_NETWORKING=y' "${config}"
+            grep -qx '# CONFIG_WIFI_STA_AUTO_DHCPV4 is not set' "${config}"
+            grep -qx 'CONFIG_NET_TCP=y' "${config}"
+            grep -qx '# CONFIG_NET_IPV6 is not set' "${config}"
+            grep -qx 'CONFIG_HTTP_SERVER=y' "${config}"
+            grep -qx 'CONFIG_HTTP_SERVER_VERSION_1=y' "${config}"
+            grep -qx '# CONFIG_HTTP_SERVER_VERSION_2 is not set' "${config}"
+            grep -qx 'CONFIG_HTTP_SERVER_WEBSOCKET=y' "${config}"
+            grep -qx 'CONFIG_ZVFS_EVENTFD_MAX=2' "${config}"
+          fi
           grep -qx 'CONFIG_BT=y' "${config}"
           # Every released board must expose the runtime BLE-name command.
           # The default is y in Kconfig, and the board files also say so; this
@@ -431,9 +433,11 @@ jobs:
             grep -qx 'CONFIG_SPIRAM_TYPE_ESPPSRAM64=y' "${config}"
             grep -qx 'CONFIG_SPIRAM_SPEED_80M=y' "${config}"
             grep -qx '# CONFIG_ESP_SPIRAM_MEMTEST is not set' "${config}"
-            grep -qx 'CONFIG_ESP_WIFI_HEAP_SYSTEM=y' "${config}"
-            grep -qx '# CONFIG_ESP_WIFI_HEAP_SPIRAM is not set' "${config}"
-            grep -qx '# CONFIG_ESP32_WIFI_NET_ALLOC_SPIRAM is not set' "${config}"
+            if grep -qx 'CONFIG_WIFI=y' "${config}"; then
+              grep -qx 'CONFIG_ESP_WIFI_HEAP_SYSTEM=y' "${config}"
+              grep -qx '# CONFIG_ESP_WIFI_HEAP_SPIRAM is not set' "${config}"
+              grep -qx '# CONFIG_ESP32_WIFI_NET_ALLOC_SPIRAM is not set' "${config}"
+            fi
           fi
 
           # Panel builds must keep PSRAM, LVGL and the touch stack enabled:
@@ -447,11 +451,14 @@ jobs:
             # LVGL emits big-endian RGB565 for the ST7789; without the swap the
             # panel shows magenta with colour fringes.
             grep -qx 'CONFIG_LV_COLOR_16_SWAP=y' "${config}"
+            grep -qx 'CONFIG_LV_Z_LVGL_WORKQUEUE_PRIORITY=10' "${config}"
+            grep -qx 'CONFIG_LV_Z_FLUSH_THREAD=y' "${config}"
+            grep -qx 'CONFIG_LV_Z_FLUSH_THREAD_PRIORITY=8' "${config}"
             grep -qx 'CONFIG_LINKR_LCD_IO_EXPANDER_ADDR=0x24' "${config}"
             grep -qx 'CONFIG_ESPTOOLPY_FLASHSIZE="8MB"' "${config}"
             # The panel authorizes pairing from the on-screen PAIR button, not
             # the GPIO1 jumper (which carries the touch I2C clock here).
-            grep -qx 'CONFIG_LINKR_BLE_BRIDGE_PAIRING_GPIO_AUTH=n' "${config}"
+            grep -qx '# CONFIG_LINKR_BLE_BRIDGE_PAIRING_GPIO_AUTH is not set' "${config}"
             grep -qx 'CONFIG_LINKR_BLE_PAIRING_AUTH_TOUCH=y' "${config}"
             # The panel image cannot fit the WiFi radio in internal SRAM (see
             # the measurements in boards/linkr_c5_touch_lcd.conf). If this

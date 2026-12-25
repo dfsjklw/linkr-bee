@@ -35,23 +35,49 @@ static const struct gpio_dt_spec pairing_gpio =
 
 /* On-screen authorization window (CONFIG_LINKR_BLE_PAIRING_AUTH_TOUCH).
  *
- * Holds a k_uptime_get_32() deadline; 0 means "no window". The 32-bit
- * millisecond counter wraps after ~49 days, so every comparison uses signed
- * subtraction and stays correct across the rollover.
+ * Keeps a full 64-bit k_uptime_get() deadline under a spinlock so a window
+ * can never collapse near a 32-bit boundary or reopen after ~24.85 / 49.7 days
+ * when no periodic poller clears it.
  */
-static atomic_t pairing_deadline;
+static struct k_spinlock pairing_window_lock;
+static int64_t pairing_deadline_ms;
+static bool pairing_window_active;
 
 #define PAIRING_WINDOW_MAX_MS 300000U
 
 static bool pairing_window_open(void)
 {
-	uint32_t deadline = (uint32_t)atomic_get(&pairing_deadline);
+	k_spinlock_key_t key = k_spin_lock(&pairing_window_lock);
+	bool open = false;
 
-	if (deadline == 0U) {
-		return false;
+	if (pairing_window_active) {
+		if (k_uptime_get() < pairing_deadline_ms) {
+			open = true;
+		} else {
+			pairing_window_active = false;
+			pairing_deadline_ms = 0;
+		}
 	}
 
-	return (int32_t)(deadline - k_uptime_get_32()) > 0;
+	k_spin_unlock(&pairing_window_lock, key);
+	return open;
+}
+
+static bool pairing_window_consume(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&pairing_window_lock);
+	bool consumed = false;
+
+	if (pairing_window_active) {
+		if (k_uptime_get() < pairing_deadline_ms) {
+			consumed = true;
+		}
+		pairing_window_active = false;
+		pairing_deadline_ms = 0;
+	}
+
+	k_spin_unlock(&pairing_window_lock, key);
+	return consumed;
 }
 
 /* The host almost never starts pairing while the user is still holding the key:
@@ -172,8 +198,7 @@ static void pairing_complete(struct bt_conn *conn, bool bonded)
 	/* Single use: the window closes the moment it has done its job, so a
 	 * forgotten tap cannot keep the device pairable.
 	 */
-	if (pairing_window_open()) {
-		atomic_set(&pairing_deadline, 0);
+	if (pairing_window_consume()) {
 		LOG_INF("Pairing window closed after successful pairing");
 	}
 	/* Zephyr BT_SETTINGS persists the negotiated keys; never log them. */
@@ -266,6 +291,8 @@ void linkr_ble_security_connected(struct bt_conn *conn)
 
 int linkr_ble_pairing_authorize(uint32_t duration_ms)
 {
+	k_spinlock_key_t key;
+
 	if (!IS_ENABLED(CONFIG_LINKR_BLE_PAIRING_AUTH_TOUCH)) {
 		return -ENOTSUP;
 	}
@@ -279,51 +306,58 @@ int linkr_ble_pairing_authorize(uint32_t duration_ms)
 		return -EINVAL;
 	}
 
-	uint32_t deadline = k_uptime_get_32() + duration_ms;
+	key = k_spin_lock(&pairing_window_lock);
+	pairing_deadline_ms = k_uptime_get() + (int64_t)duration_ms;
+	pairing_window_active = true;
+	k_spin_unlock(&pairing_window_lock, key);
 
-	/* 0 encodes "closed", so a deadline that lands on it (or on the exact
-	 * rollover) is nudged forward by a millisecond.
-	 */
-	if (deadline == 0U || deadline == k_uptime_get_32()) {
-		deadline = k_uptime_get_32() + 1U;
-	}
-
-	atomic_set(&pairing_deadline, (atomic_val_t)deadline);
 	LOG_INF("Pairing window open for %u ms", (unsigned int)duration_ms);
 	return 0;
 }
 
 void linkr_ble_pairing_cancel(void)
 {
+	k_spinlock_key_t key;
+	bool was_open;
+
 	if (!IS_ENABLED(CONFIG_LINKR_BLE_PAIRING_AUTH_TOUCH)) {
 		return;
 	}
 
-	if (atomic_get(&pairing_deadline) != 0) {
-		atomic_set(&pairing_deadline, 0);
+	key = k_spin_lock(&pairing_window_lock);
+	was_open = pairing_window_active;
+	pairing_window_active = false;
+	pairing_deadline_ms = 0;
+	k_spin_unlock(&pairing_window_lock, key);
+
+	if (was_open) {
 		LOG_INF("Pairing window closed");
 	}
 }
 
 int32_t linkr_ble_pairing_remaining_ms(void)
 {
-	uint32_t deadline;
-	int32_t remaining;
+	k_spinlock_key_t key;
+	int64_t remaining;
 
 	if (!IS_ENABLED(CONFIG_LINKR_BLE_PAIRING_AUTH_TOUCH)) {
 		return -1;
 	}
 
-	deadline = (uint32_t)atomic_get(&pairing_deadline);
-	if (deadline == 0U) {
+	key = k_spin_lock(&pairing_window_lock);
+	if (!pairing_window_active) {
+		k_spin_unlock(&pairing_window_lock, key);
 		return -1;
 	}
 
-	remaining = (int32_t)(deadline - k_uptime_get_32());
+	remaining = pairing_deadline_ms - k_uptime_get();
 	if (remaining <= 0) {
-		atomic_set(&pairing_deadline, 0);
+		pairing_window_active = false;
+		pairing_deadline_ms = 0;
+		k_spin_unlock(&pairing_window_lock, key);
 		return -1;
 	}
 
-	return remaining;
+	k_spin_unlock(&pairing_window_lock, key);
+	return (int32_t)remaining;
 }

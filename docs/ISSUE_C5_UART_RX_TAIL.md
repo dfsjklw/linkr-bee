@@ -5,8 +5,8 @@
 UART 才出现。
 
 **范围：只在 C5 LCD（Waveshare 面板）构建上出现；非 LCD 的 C5 DevKitC 不出现。**
-因此 `CONFIG_LINKR_UART_RX_TAIL_POLL` 默认关闭，仅由
-`boards/linkr_c5_touch_lcd.conf` 打开。
+因此 `boards/linkr_c5_touch_lcd.conf` 将 `CONFIG_UART_ESP32_RX_FIFO_THRESH`
+设为 `1`（每字节中断）；早期的 50 ms 轮询与它重叠，已删除。
 
 ## 现象
 
@@ -62,11 +62,9 @@ AHB/APB FIFO 路径；问题很可能落在 Zephyr `drivers/serial/uart_esp32.c`
 
 - 在 App 的 UART 设置里重新应用一次（`@u=<rate>,...`）：重新配置会清掉端口
   状态，滞留的尾部立即出现（主要规避手段）；
-- LCD 构建已启用 50 ms 轮询（`CONFIG_LINKR_UART_RX_TAIL_POLL=y`，仅该板）；
-  它能缓解但**不能保证**取到尾部；
+- LCD 构建已启用 `CONFIG_UART_ESP32_RX_FIFO_THRESH=1`（每字节中断；1.5 Mbaud 下
+  约 15 万次中断/秒，需评估 CPU 负载）；早期的 50 ms 轮询已删除；
 - 或降到 115200（正常）；
-- 或临时构建 `CONFIG_UART_ESP32_RX_FIFO_THRESH=1`（每字节中断；1.5 Mbaud 下
-  约 15 万次中断/秒，需评估 CPU 负载）。
 
 ## 相关代码与提交
 

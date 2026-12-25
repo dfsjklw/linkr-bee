@@ -17,9 +17,6 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/mem_stats.h>
-#include <zephyr/sys/cpu_load.h>
-#include <esp_heap_caps.h>
-#include <esp_psram.h>
 #include <zephyr/version.h>
 #include <zephyr/sys/sys_heap.h>
 
@@ -30,6 +27,13 @@
 #include "linkr_ui.h"
 
 #if defined(CONFIG_LINKR_LCD) && defined(CONFIG_LVGL)
+
+#if IS_ENABLED(CONFIG_CPU_LOAD)
+#include <zephyr/sys/cpu_load.h>
+#endif
+#if defined(CONFIG_ESP_SPIRAM)
+#include <esp_psram.h>
+#endif
 
 #include "ble_security.h"
 #include "ble_peers.h"
@@ -63,6 +67,7 @@ static uint64_t tx_total;
 static uint32_t rx_rate;
 static uint32_t tx_rate;
 
+static K_MUTEX_DEFINE(feedback_lock);
 static char feedback_msg[32];
 static int64_t feedback_until;
 
@@ -94,6 +99,15 @@ static void format_quantity(char *buf, size_t len, uint64_t value)
 	snprintf(buf, len, "%u", (unsigned int)value);
 }
 
+static void format_uptime(char *buf, size_t len)
+{
+	int64_t seconds = k_uptime_get() / 1000;
+
+	snprintf(buf, len, "%02d:%02d:%02d", (int)(seconds / 3600),
+		 (int)((seconds / 60) % 60), (int)(seconds % 60));
+}
+
+#if IS_ENABLED(CONFIG_LINKR_BLE_BRIDGE_WIFI)
 /* Pull "key=value" out of a comma-separated status line ("wifi=connected,
  * ssid=lab,ip=10.0.0.2"). The value is truncated to @p len.
  */
@@ -122,14 +136,6 @@ static void extract_field(const char *line, const char *key, char *out, size_t l
 		}
 		p += key_len;
 	}
-}
-
-static void format_uptime(char *buf, size_t len)
-{
-	int64_t seconds = k_uptime_get() / 1000;
-
-	snprintf(buf, len, "up %02d:%02d:%02d", (int)(seconds / 3600),
-		 (int)((seconds / 60) % 60), (int)(seconds % 60));
 }
 
 /* ---------------------------------------------------------------------- */
@@ -175,23 +181,6 @@ static void update_network(void)
 	linkr_ui_set_link(LINKR_UI_LINK_WIFI, linkr_wifi_has_ip());
 }
 
-/* Card 1 row 3: the BLE link itself. This is the one row that answers "can the
- * console work at all" -- `adv` means nobody is connected, `open` means a
- * central is attached but unencrypted, `enc L2` is the post-pairing state.
- */
-static void update_ble(void)
-{
-	char state[24] = "";
-	char line[48];
-
-	(void)linkr_bridge_ble_format(state, sizeof(state));
-
-	snprintf(line, sizeof(line), "%s  h%u/8", state, linkr_bridge_bond_count());
-	linkr_ui_set_field(LINKR_UI_FIELD_BLE, line);
-
-	linkr_ui_set_link(LINKR_UI_LINK_BLE, linkr_bridge_ble_connected());
-}
-
 static void update_lan(void)
 {
 	char ws[96] = "";
@@ -233,6 +222,37 @@ static void update_dav(void)
 	snprintf(line, sizeof(line), "dav %s  q %s  fail %s", state, queue, failures);
 	linkr_ui_set_field(LINKR_UI_FIELD_DAV, line);
 }
+#endif /* CONFIG_LINKR_BLE_BRIDGE_WIFI */
+
+/* The BLE link itself. This is the row that answers "can the console work at
+ * all" -- `advertising` means nobody is connected, `connected open` means
+ * unencrypted, `connected enc L2` is the post-pairing state.
+ */
+static void update_ble(void)
+{
+	char state[24] = "";
+	const char *short_state;
+	char line[48];
+	enum linkr_ui_tone tone = LINKR_UI_TONE_MUTED;
+
+	(void)linkr_bridge_ble_format(state, sizeof(state));
+
+	if (strncmp(state, "connected ", 10) == 0) {
+		short_state = state + 10;
+		tone = (strstr(short_state, "enc") != NULL) ?
+		       LINKR_UI_TONE_OK : LINKR_UI_TONE_WARN;
+	} else if (strcmp(state, "advertising") == 0) {
+		short_state = "adv";
+	} else {
+		short_state = state;
+	}
+
+	snprintf(line, sizeof(line), "%s  h%u/8", short_state,
+		 linkr_bridge_bond_count());
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_BLE, line, tone);
+
+	linkr_ui_set_link(LINKR_UI_LINK_BLE, linkr_bridge_ble_connected());
+}
 
 static void update_uart(void)
 {
@@ -240,18 +260,22 @@ static void update_uart(void)
 	char line[48];
 
 	(void)linkr_bridge_uart_format(frame, sizeof(frame));
+	{
+		char *no_flow = strstr(frame, " no-flow");
+
+		if (no_flow != NULL) {
+			*no_flow = '\0';
+		}
+	}
 
 	if (!IS_ENABLED(CONFIG_LINKR_BLE_BRIDGE_UART_AUTOBAUD)) {
-		snprintf(line, sizeof(line), "%s  auto off", frame);
+		snprintf(line, sizeof(line), "%s", frame);
 	} else if (linkr_uart_autobaud_running() || !linkr_uart_autobaud_verified()) {
-		/* A pass in flight reads "probe" even before it decides anything:
-		 * the follower is on-demand now, so the detector sits idle at boot
-		 * and "lock" only means the current rate has been measured. */
-		snprintf(line, sizeof(line), "%s  auto probe", frame);
+		snprintf(line, sizeof(line), "%s  probe", frame);
 	} else {
-		snprintf(line, sizeof(line), "%s  auto lock", frame);
+		snprintf(line, sizeof(line), "%s  lock", frame);
 	}
-	linkr_ui_set_field(LINKR_UI_FIELD_UART, line);
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_UART, line, LINKR_UI_TONE_NORMAL);
 }
 
 static void update_counters(void)
@@ -265,16 +289,21 @@ static void update_counters(void)
 	format_quantity(tx_text, sizeof(tx_text), tx_total);
 	format_quantity(rate_text, sizeof(rate_text), rx_rate);
 
-	snprintf(line, sizeof(line), "RX %s  TX %s  %s/s", rx_text, tx_text, rate_text);
-	linkr_ui_set_field(LINKR_UI_FIELD_TRAFFIC, line);
+	snprintf(line, sizeof(line), "%s / %s  %s/s", rx_text, tx_text, rate_text);
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_TRAFFIC, line,
+				 rx_rate > 0U ? LINKR_UI_TONE_RX :
+						LINKR_UI_TONE_NORMAL);
 }
 
 static void update_health(void)
 {
 	char line[40];
+	uint32_t drops = linkr_bridge_drop_count();
 
 	(void)linkr_bridge_health_format(line, sizeof(line));
-	linkr_ui_set_field(LINKR_UI_FIELD_BUFFER, line);
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_BUFFER, line,
+				 drops > 0U ? LINKR_UI_TONE_DANGER :
+					      LINKR_UI_TONE_NORMAL);
 }
 
 static void update_system(void)
@@ -293,7 +322,7 @@ static void update_system(void)
 	} else {
 		snprintf(line, sizeof(line), "%s", uptime);
 	}
-	linkr_ui_set_field(LINKR_UI_FIELD_SYSTEM, line);
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_SYSTEM, line, LINKR_UI_TONE_NORMAL);
 }
 
 #if !IS_ENABLED(CONFIG_LINKR_BLE_BRIDGE_WIFI)
@@ -301,99 +330,133 @@ static void update_extra(void)
 {
 	char qty[12];
 	char line[56];
+	uint32_t ble_drop = linkr_ble_peer_dropped();
+	const char *cause = linkr_watchdog_reset_cause_str();
+	bool bad_reset = (strcmp(cause, "watchdog") == 0 ||
+			  strcmp(cause, "brownout") == 0 ||
+			  strcmp(cause, "cpu lockup") == 0);
 
-	format_quantity(qty, sizeof(qty), linkr_ble_peer_dropped());
-	snprintf(line, sizeof(line), "ble tx drop %s", qty);
-	linkr_ui_set_field(LINKR_UI_FIELD_BLE_DROP, line);
+	format_quantity(qty, sizeof(qty), ble_drop);
+	snprintf(line, sizeof(line), "ble tx %s", qty);
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_BLE_DROP, line,
+				 ble_drop > 0U ? LINKR_UI_TONE_DANGER :
+						 LINKR_UI_TONE_MUTED);
 
-	format_quantity(qty, sizeof(qty), linkr_bridge_drop_count());
-	snprintf(line, sizeof(line), "uart drop %s", qty);
-	linkr_ui_set_field(LINKR_UI_FIELD_UART_DROP, line);
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_RESET, cause,
+				 bad_reset ? LINKR_UI_TONE_WARN :
+					     LINKR_UI_TONE_NORMAL);
 
-	snprintf(line, sizeof(line), "reset %s", linkr_watchdog_reset_cause_str());
-	linkr_ui_set_field(LINKR_UI_FIELD_RESET, line);
-
-	snprintf(line, sizeof(line), "fw %s / %s",
+	snprintf(line, sizeof(line), "v%s / %s",
 		 CONFIG_LINKR_BLE_BRIDGE_FIRMWARE_VERSION, KERNEL_VERSION_STRING);
-	linkr_ui_set_field(LINKR_UI_FIELD_FW, line);
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_FW, line, LINKR_UI_TONE_NORMAL);
 
-	snprintf(line, sizeof(line), "grid %ux%u %s",
+	snprintf(line, sizeof(line), "%ux%u %s",
 		 (unsigned int)linkr_terminal_cols(), (unsigned int)linkr_terminal_rows(),
 		 linkr_terminal_wide() ? "wide" : "narrow");
-	linkr_ui_set_field(LINKR_UI_FIELD_GRID, line);
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_GRID, line,
+				 linkr_terminal_wide() ? LINKR_UI_TONE_RX :
+							 LINKR_UI_TONE_NORMAL);
 
+#if defined(CONFIG_ESP_SPIRAM)
 	{
-		size_t free_k = heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024U;
+		intptr_t vaddr = 0;
+		size_t avail = 0U;
 		size_t total_k = esp_psram_get_size() / 1024U;
 
-		snprintf(line, sizeof(line), "psram %uK/%uK", (unsigned int)free_k,
-			 (unsigned int)total_k);
+		if (esp_psram_get_mapped_region(&vaddr, &avail) == ESP_OK) {
+			snprintf(line, sizeof(line), "%uK / %uK",
+				 (unsigned int)(avail / 1024U), (unsigned int)total_k);
+		} else {
+			snprintf(line, sizeof(line), "? / %uK", (unsigned int)total_k);
+		}
 	}
-	linkr_ui_set_field(LINKR_UI_FIELD_PSRAM, line);
+#else
+	snprintf(line, sizeof(line), "n/a");
+#endif
+	linkr_ui_set_field_toned(LINKR_UI_FIELD_PSRAM, line, LINKR_UI_TONE_NORMAL);
 }
 #endif
 
 static void update_terminal_bar(void)
 {
 	char rate_text[12];
-	char line[64];
+	char left[32];
+	char right[24];
 
 	format_quantity(rate_text, sizeof(rate_text), rx_rate);
+	snprintf(left, sizeof(left), "%ux%u  %u",
+		 (unsigned int)linkr_terminal_cols(),
+		 (unsigned int)linkr_terminal_rows(),
+		 (unsigned int)linkr_bridge_uart_baud());
 #if IS_ENABLED(CONFIG_CPU_LOAD)
 	{
 		int load = cpu_load_get_cpu(0U, true);
 
-		snprintf(line, sizeof(line), "%ux%u  %u  %s/s  cpu %d%%",
-			 (unsigned int)linkr_terminal_cols(),
-			 (unsigned int)linkr_terminal_rows(),
-			 (unsigned int)linkr_bridge_uart_baud(), rate_text,
+		snprintf(right, sizeof(right), "%s/s  %d%%", rate_text,
 			 load > 0 ? load / 10 : 0);
 	}
 #else
-	snprintf(line, sizeof(line), "%ux%u  %u  %s/s",
-		 (unsigned int)linkr_terminal_cols(),
-		 (unsigned int)linkr_terminal_rows(),
-		 (unsigned int)linkr_bridge_uart_baud(), rate_text);
+	snprintf(right, sizeof(right), "%s/s", rate_text);
 #endif
-	linkr_ui_set_terminal_bar(line);
+	linkr_ui_set_terminal_metrics(left, right,
+				      rx_rate > 0U ? LINKR_UI_TONE_RX :
+						     LINKR_UI_TONE_MUTED);
+}
+
+static enum linkr_ui_tone infer_feedback_tone(const char *text)
+{
+	if (text[0] == '!' || strstr(text, "failed") != NULL) {
+		return LINKR_UI_TONE_DANGER;
+	}
+	return LINKR_UI_TONE_OK;
 }
 
 /* The feedback line is never blank.
  *
- * Priority: pairing countdown > transient action result > idle status. The
- * idle state shows dropped bytes when there are any, because a lossy
- * BLE/LAN-to-UART queue is otherwise completely silent on the panel (it only
- * reaches the "@i?" diagnostics and a WRN log line).
+ * Priority: pairing countdown > transient action result > idle status.
  */
 static void update_feedback(void)
 {
 	char line[48];
+	char cached[sizeof(feedback_msg)];
+	bool show_cached = false;
 	int32_t pairing = linkr_ble_pairing_remaining_ms();
 	uint32_t drops;
+
+	linkr_ui_set_pairing_countdown(pairing);
 
 	if (pairing > 0) {
 		snprintf(line, sizeof(line), "pairing window %ds",
 			 (int)((pairing + 999) / 1000));
-		linkr_ui_set_feedback(line);
+		linkr_ui_set_feedback_toned(line, LINKR_UI_TONE_WARN);
 		return;
 	}
 
+	k_mutex_lock(&feedback_lock, K_FOREVER);
 	if (feedback_until > 0 && k_uptime_get() < feedback_until) {
-		linkr_ui_set_feedback(feedback_msg);
+		memcpy(cached, feedback_msg, sizeof(cached));
+		show_cached = true;
+	} else {
+		feedback_until = 0;
+	}
+	k_mutex_unlock(&feedback_lock);
+
+	if (show_cached) {
+		linkr_ui_set_feedback_toned(cached, infer_feedback_tone(cached));
 		return;
 	}
-
-	feedback_until = 0;
 
 	drops = linkr_bridge_drop_count();
 	if (drops > 0U) {
-		snprintf(line, sizeof(line), "! uart dropped %u bytes", drops);
+		snprintf(line, sizeof(line), "uart dropped %u bytes", drops);
+		linkr_ui_set_feedback_toned(line, LINKR_UI_TONE_DANGER);
 	} else if (rx_rate > 0U) {
-		snprintf(line, sizeof(line), "rx live, no drops");
+		linkr_ui_set_feedback_toned("rx live | no drops",
+					    LINKR_UI_TONE_OK);
 	} else {
-		snprintf(line, sizeof(line), "rx idle, no drops");
+		linkr_ui_set_feedback_toned("rx idle | no drops",
+					    LINKR_UI_TONE_MUTED);
 	}
-	linkr_ui_set_feedback(line);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -414,10 +477,12 @@ static void panel_work_handler(struct k_work *work)
 	rx_rate = rx;
 	tx_rate = tx;
 
+#if IS_ENABLED(CONFIG_LINKR_BLE_BRIDGE_WIFI)
 	update_network();
-	update_ble();
 	update_lan();
 	update_dav();
+#endif
+	update_ble();
 	update_uart();
 	update_counters();
 	update_health();
@@ -431,7 +496,8 @@ static void panel_work_handler(struct k_work *work)
 	(void)k_work_reschedule(&panel_work, K_MSEC(PANEL_PERIOD_MS));
 }
 
-/* Apply a requested grid change in UI context. */
+/* Apply a requested grid change on the terminal workqueue (serialized with
+ * flush_handler() so the grid state and canvas cannot race). */
 static void grid_work_handler(struct k_work *work)
 {
 	char text[32];
@@ -448,23 +514,30 @@ static void grid_work_handler(struct k_work *work)
 
 void linkr_panel_request_grid(bool wide)
 {
+	struct k_work_q *queue = linkr_terminal_workqueue();
+
 	atomic_set(&grid_request_wide, wide ? 1 : 0);
-	(void)k_work_submit(&grid_work);
+	if (queue != NULL) {
+		(void)k_work_submit_to_queue(queue, &grid_work);
+	}
 }
 
 void linkr_panel_feedback(const char *text)
 {
+	char copy[sizeof(feedback_msg)];
+
 	if (text == NULL) {
 		return;
 	}
 
+	k_mutex_lock(&feedback_lock, K_FOREVER);
 	snprintk(feedback_msg, sizeof(feedback_msg), "%s", text);
 	feedback_until = k_uptime_get() + FEEDBACK_HOLD_MS;
+	memcpy(copy, feedback_msg, sizeof(copy));
+	k_mutex_unlock(&feedback_lock);
 
-	/* Show it immediately; the next tick restores the pairing countdown if
-	 * a window is open.
-	 */
-	linkr_ui_set_feedback(feedback_msg);
+	/* Show it immediately; never hold feedback_lock across lvgl_lock(). */
+	linkr_ui_set_feedback_toned(copy, infer_feedback_tone(copy));
 }
 
 static int linkr_panel_init(void)

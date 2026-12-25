@@ -367,7 +367,7 @@ def main() -> int:
     expected_counts = {
         "desktop": 28,
         "cli": len(CLI_TARGETS),
-        "firmware": 6,
+        "firmware": len(FIRMWARE_BOARDS),
         "web": 1,
         "apk": 1,
     }

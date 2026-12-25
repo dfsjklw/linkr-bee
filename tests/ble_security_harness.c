@@ -106,20 +106,6 @@ static const void *bt_conn_get_dst(struct bt_conn *conn) { return conn; }
 static bool bt_le_bond_exists(uint8_t id, const void *dst)
 { assert(id == 1 && dst); return bonded_peer; }
 
-/* Zephyr's atomic_t, and the accessors the pairing window uses. atomic_set()
- * returns the previous value, and the window logic reads it back through
- * atomic_get(), so the fake keeps both contracts. */
-typedef long atomic_t;
-typedef long atomic_val_t;
-static atomic_val_t atomic_get(const atomic_t *target) { return *target; }
-static atomic_val_t atomic_set(atomic_t *target, atomic_val_t value)
-{ atomic_val_t old = *target; *target = value; return old; }
-
-/* Controllable millisecond clock: the window is pure deadline arithmetic
- * against k_uptime_get_32(), rollover included, so the scenarios move it. */
-static uint32_t uptime_ms;
-static uint32_t k_uptime_get_32(void) { return uptime_ms; }
-
 /* linkr_ble_pairing_authorize() calls linkr_ble_pairing_cancel() before the
  * latter is defined, and normally gets the prototype from
  * src/ble_security.h, which cannot be included here because it pulls in
@@ -289,23 +275,48 @@ int main(int argc, char **argv)
 
         /* Expiry closes the window instead of leaving it stale. */
         assert(linkr_ble_pairing_authorize(500) == 0);
-        uptime_ms += 499;
+        fake_uptime_ms += 499;
         assert(linkr_ble_pairing_remaining_ms() == 1);
         assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_SUCCESS);
-        uptime_ms += 2;
+        fake_uptime_ms += 2;
         assert(linkr_ble_pairing_remaining_ms() == -1);
         assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_PAIR_NOT_ALLOWED);
 
-        /* A deadline that computes to 0 encodes "closed", so it is nudged. */
-        uptime_ms = 0xFFFFFFFEu;
+        /* Crossing the 32-bit boundary preserves the exact window length. */
+        fake_uptime_ms = (INT64_C(1) << 32) - 2;
         assert(linkr_ble_pairing_authorize(2) == 0);
+        assert(linkr_ble_pairing_remaining_ms() == 2);
+        assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_SUCCESS);
+        fake_uptime_ms += 1;
         assert(linkr_ble_pairing_remaining_ms() == 1);
+        assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_SUCCESS);
+        fake_uptime_ms += 1;
+        assert(linkr_ble_pairing_remaining_ms() == -1);
+        assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_PAIR_NOT_ALLOWED);
 
-        /* The 32-bit counter wraps after ~49 days; the signed difference in
-         * pairing_window_open() keeps the window correct across the rollover. */
-        uptime_ms = 0xFFFFFF00u;
+        /* Regression: a 60 s window landing on the 32-bit wrap must stay 60 s,
+         * not collapse to 1 ms. */
+        fake_uptime_ms = INT64_C(0xFFFF15A0);
+        assert(linkr_ble_pairing_authorize(60000) == 0);
+        assert(linkr_ble_pairing_remaining_ms() == 60000);
+        fake_uptime_ms += 59999;
+        assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_SUCCESS);
+        fake_uptime_ms += 1;
+        assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_PAIR_NOT_ALLOWED);
+
+        /* An expired window must never reopen after 2^31 or 2^32 ms even when
+         * linkr_ble_pairing_remaining_ms() is never called. */
+        fake_uptime_ms = 1000;
         assert(linkr_ble_pairing_authorize(1000) == 0);
-        uptime_ms = 0x10u; /* 0x110 ms of wall time later, wrapped */
+        fake_uptime_ms = 1000 + (INT64_C(1) << 31);
+        assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_PAIR_NOT_ALLOWED);
+        fake_uptime_ms = 1000 + (INT64_C(1) << 32);
+        assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_PAIR_NOT_ALLOWED);
+
+        /* Full 64-bit arithmetic stays open across the 32-bit rollover. */
+        fake_uptime_ms = INT64_C(0xFFFFFF00);
+        assert(linkr_ble_pairing_authorize(1000) == 0);
+        fake_uptime_ms = INT64_C(0x100000010); /* 0x110 ms later */
         assert(linkr_ble_pairing_remaining_ms() == 1000 - 0x110);
         assert(registered_auth->pairing_accept(&conn, &feat) == BT_SECURITY_ERR_SUCCESS);
     } else if (!strcmp(argv[1], "touch_only")) {

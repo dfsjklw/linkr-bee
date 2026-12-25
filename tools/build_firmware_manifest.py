@@ -32,6 +32,7 @@ BOARD_NAMES = {
     "esp32c3-devkitm": "ESP32-C3 DevKitM",
     "esp32c3-devkitc": "ESP32-C3 DevKitC",
     "esp32c5-devkitc": "ESP32-C5 DevKitC",
+    "esp32c5-waveshare-lcd": "ESP32-C5 Waveshare Touch LCD 2.8",
     "esp32-wroom-32": "ESP32-WROOM-32 DevKitC",
 }
 

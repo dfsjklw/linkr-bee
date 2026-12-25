@@ -38,6 +38,8 @@
 #define LOG_WRN(...)
 #define LOG_INF(...)
 #define K_MSEC(x) (x)
+#define K_NO_WAIT 0
+#define K_FOREVER 0
 
 typedef int atomic_t;
 typedef int atomic_val_t;
@@ -67,9 +69,9 @@ static inline bool atomic_cas(atomic_t *target, atomic_val_t old_value,
 	return true;
 }
 
-static inline void atomic_inc(atomic_t *target)
+static inline void atomic_add(atomic_t *target, atomic_val_t value)
 {
-	(*target)++;
+	*target += value;
 }
 
 static inline void atomic_sub(atomic_t *target, atomic_val_t value)
@@ -77,22 +79,23 @@ static inline void atomic_sub(atomic_t *target, atomic_val_t value)
 	*target -= value;
 }
 
-typedef int k_spinlock_key_t;
-
-struct k_spinlock {
+struct k_mutex {
 	int unused;
 };
 
-static inline k_spinlock_key_t k_spin_lock(struct k_spinlock *lock)
+#define K_MUTEX_DEFINE(name) struct k_mutex name
+
+static inline int k_mutex_lock(struct k_mutex *mutex, int timeout)
 {
-	ARG_UNUSED(lock);
+	ARG_UNUSED(mutex);
+	ARG_UNUSED(timeout);
 	return 0;
 }
 
-static inline void k_spin_unlock(struct k_spinlock *lock, k_spinlock_key_t key)
+static inline int k_mutex_unlock(struct k_mutex *mutex)
 {
-	ARG_UNUSED(lock);
-	ARG_UNUSED(key);
+	ARG_UNUSED(mutex);
+	return 0;
 }
 
 struct k_work {
@@ -166,6 +169,12 @@ static unsigned int row_pushes;
 
 static bool inject_on_update;
 static char injected[32];
+static uint8_t fake_active_page = LINKR_UI_PAGE_TERMINAL;
+
+uint8_t linkr_ui_active_page(void)
+{
+	return fake_active_page;
+}
 
 void linkr_ui_terminal_render(uint8_t nrows, uint8_t ncols, const char *cells,
 			      size_t stride, const uint8_t *fg, const uint8_t *bg)
@@ -219,6 +228,7 @@ static void reset_state(void)
 	feed_tail = 0U;
 	atomic_set(&feed_dropped, 0);
 	atomic_set(&flush_pending, 0);
+	atomic_set(&render_dirty, 0);
 	atomic_set(&feed_resync, 0);
 	atomic_set(&unread, 0);
 	drop_report_at = 0;
@@ -227,6 +237,9 @@ static void reset_state(void)
 	csi_len = 0U;
 	csi[0] = '\0';
 	osc_len = 0U;
+	utf8_len = 0U;
+	utf8_cp = 0U;
+	fake_active_page = LINKR_UI_PAGE_TERMINAL;
 	view_clear();
 
 	memset(shown, 0, sizeof(shown));
@@ -587,6 +600,74 @@ static void test_flush_is_one_batch(void)
 	CHECK(row_pushes == linkr_terminal_rows());
 }
 
+static void test_sgr_reset_and_long_csi(void)
+{
+	reset_state();
+	/* Empty SGR "\x1b[m" must clear background and reverse. */
+	linkr_terminal_feed((const uint8_t *)"\x1b[44;7mX\x1b[mY", 12);
+	flush_handler(NULL);
+	CHECK(shown_bg[0][0] == ANSI_DEFAULT_COLOR);
+	CHECK(shown_fg[0][0] == 0U);
+	CHECK(shown_bg[0][1] == 0xFFU);
+	CHECK(shown_fg[0][1] == ANSI_DEFAULT_COLOR);
+
+	/* Combined 24-bit fg+bg SGR exceeds the old 24-byte csi buffer. */
+	reset_state();
+	{
+		const char *seq = "\x1b[1;38;2;255;0;0;48;2;0;0;255mZ";
+
+		linkr_terminal_feed((const uint8_t *)seq, strlen(seq));
+	}
+	flush_handler(NULL);
+	CHECK(shown[0][0] == 'Z');
+	CHECK(shown_fg[0][0] == 1U);
+	CHECK(shown_bg[0][0] == 4U);
+}
+
+static void test_large_csi_saturates(void)
+{
+	reset_state();
+	linkr_terminal_feed((const uint8_t *)"\x1b[1;30H\x1b[999C\x1b[999B#", 20);
+	flush_handler(NULL);
+	CHECK(shown[linkr_terminal_rows() - 1U][linkr_terminal_cols() - 1U] == '#');
+}
+
+static void test_multi_private_mode_and_alt_lf(void)
+{
+	reset_state();
+	linkr_terminal_feed((const uint8_t *)"MAIN", 4);
+	flush_handler(NULL);
+
+	linkr_terminal_feed((const uint8_t *)"\x1b[?25;1049h", 11);
+	linkr_terminal_feed((const uint8_t *)"\x1b[2;3HKEEP", 10);
+	/* LF in alt screen keeps column and does not erase the next line. */
+	linkr_terminal_feed((const uint8_t *)"\x1b[1;4H*\n+", 9);
+	flush_handler(NULL);
+	CHECK(shown[0][3] == '*');
+	CHECK(shown[1][2] == 'K');
+	CHECK(shown[1][3] == '+');
+	CHECK(shown[1][4] == 'E');
+
+	linkr_terminal_feed((const uint8_t *)"\x1b[?25;1049l", 11);
+	flush_handler(NULL);
+	CHECK(line_is(0, "MAIN"));
+}
+
+static void test_hidden_page_defers_render(void)
+{
+	reset_state();
+	fake_active_page = LINKR_UI_PAGE_STATUS;
+	linkr_terminal_feed((const uint8_t *)"HIDDEN\r\n", 8);
+	flush_handler(NULL);
+	CHECK(batch_calls == 0U);
+
+	fake_active_page = LINKR_UI_PAGE_TERMINAL;
+	linkr_terminal_request_redraw();
+	flush_handler(NULL);
+	CHECK(batch_calls == 1U);
+	CHECK(strcmp(last_visible_line(), "HIDDEN") == 0);
+}
+
 int main(void)
 {
 	fake_now = 1000;
@@ -607,6 +688,10 @@ int main(void)
 	test_background_and_reverse();
 	test_bytes_during_flush_reschedule();
 	test_flush_is_one_batch();
+	test_sgr_reset_and_long_csi();
+	test_large_csi_saturates();
+	test_multi_private_mode_and_alt_lf();
+	test_hidden_page_defers_render();
 
 	if (failures != 0U) {
 		fprintf(stderr, "%u terminal feed check(s) failed\n", failures);
