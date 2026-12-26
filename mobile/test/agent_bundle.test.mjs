@@ -46,10 +46,14 @@ test("the bundle exposes what the static loader imports", async () => {
   const module = await import(pathToFileURL(bundlePath).href);
   assert.equal(module.available, true);
   assert.equal(typeof module.createSerialAgent, "function");
+  assert.equal(typeof module.builtinSkillCatalog, "function");
+  assert.equal(typeof module.loadBuiltinSkill, "function");
 });
 
 test("the static web loader offers the assistant", async () => {
   const loader = await import(pathToFileURL(`${ROOT}web/agent_runtime.js`).href);
   assert.equal(loader.available, true, "the static web build must expose the assistant");
   assert.equal(typeof loader.createSerialAgent, "function");
+  assert.equal(typeof loader.builtinSkillCatalog, "function");
+  assert.equal(typeof loader.loadBuiltinSkill, "function");
 });

@@ -38,6 +38,7 @@ import {
   PROMPT_CLEAR_COMMAND,
   PROMPT_QUERY_COMMAND,
   assemblePrompt,
+  normalizePromptText,
   parsePromptChunk,
   parsePromptStatus,
   promptGetCommand,
@@ -1263,15 +1264,39 @@ const I18N = {
   },
 };
 
+function safeStorageGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Storage can be blocked or full inside a restricted WebView.
+  }
+}
+
+function safeStorageRemove(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Storage can be blocked inside a restricted WebView.
+  }
+}
+
 let theme =
-  localStorage.getItem(THEME_KEY) ||
+  safeStorageGet(THEME_KEY) ||
   (window.matchMedia &&
   window.matchMedia("(prefers-color-scheme: light)").matches
     ? "light"
     : "dark");
 
 let lang =
-  localStorage.getItem(LANG_KEY) ||
+  safeStorageGet(LANG_KEY) ||
   (navigator.language &&
   navigator.language.toLowerCase().startsWith("zh")
     ? "zh"
@@ -1376,13 +1401,13 @@ function updateToggleLabels() {
 
 function toggleTheme() {
   theme = theme === "dark" ? "light" : "dark";
-  localStorage.setItem(THEME_KEY, theme);
+  safeStorageSet(THEME_KEY, theme);
   applyTheme();
 }
 
 function toggleLanguage() {
   lang = lang === "zh" ? "en" : "zh";
-  localStorage.setItem(LANG_KEY, lang);
+  safeStorageSet(LANG_KEY, lang);
   applyLang();
 }
 
@@ -1593,6 +1618,7 @@ function renderRefLists() {
 
 function applyLang() {
   document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+  document.title = t("title");
   // The drawer renders its own rows, so re-render them (and the empty state)
   // in the new language after the static labels are updated below.
   if (typeof uiLog !== "undefined" && uiLog.open) {
@@ -1978,6 +2004,11 @@ function onFullscreenChange() {
     elements.terminalCard.classList.remove("terminal-fullscreen-fallback");
     document.body.classList.remove("terminal-fullscreen-fallback");
   }
+  const toastHost = document.getElementById("toastHost");
+  const target = document.fullscreenElement || document.body;
+  if (toastHost && target && toastHost.parentElement !== target) {
+    target.append(toastHost);
+  }
   updateFullscreenButton();
   refitTerminalAfterLayoutChange();
 }
@@ -2203,7 +2234,7 @@ const uiLog = { entries: [], hasUnread: false, open: false };
 
 /** The drawer's height can be dragged/keyboarded and is remembered per browser. */
 let eventLogHeight = (() => {
-  const stored = Number(localStorage.getItem(EVENT_LOG_HEIGHT_KEY));
+  const stored = Number(safeStorageGet(EVENT_LOG_HEIGHT_KEY));
   return Number.isFinite(stored) && stored >= EVENT_LOG_MIN_HEIGHT ? stored : null;
 })();
 
@@ -2251,7 +2282,7 @@ function applyEventLogHeight(height) {
 function resetEventLogHeight() {
   const panel = elements.eventLogPanel;
   eventLogHeight = null;
-  localStorage.removeItem(EVENT_LOG_HEIGHT_KEY);
+  safeStorageRemove(EVENT_LOG_HEIGHT_KEY);
   if (!panel) return;
   panel.style.height = "";
   panel.style.maxHeight = "";
@@ -2260,7 +2291,7 @@ function resetEventLogHeight() {
 
 function rememberEventLogHeight() {
   if (eventLogHeight !== null) {
-    localStorage.setItem(EVENT_LOG_HEIGHT_KEY, String(eventLogHeight));
+    safeStorageSet(EVENT_LOG_HEIGHT_KEY, String(eventLogHeight));
   }
 }
 
@@ -2269,6 +2300,20 @@ function uiLogLevel(text) {
   if (text.startsWith("[warn]") || text.startsWith("[disconnected]")) return "warn";
   if (text === "[ready]") return "info";
   return "info";
+}
+
+function createUiLogRow(entry) {
+  const line = document.createElement("div");
+  line.className = "event-log-line";
+  line.dataset.level = entry.level;
+  const time = document.createElement("span");
+  time.className = "event-log-time";
+  time.textContent = entry.at;
+  const message = document.createElement("span");
+  message.className = "event-log-message";
+  message.textContent = entry.text;
+  line.append(time, message);
+  return line;
 }
 
 function renderUiLog() {
@@ -2284,17 +2329,7 @@ function renderUiLog() {
     return;
   }
   for (const entry of uiLog.entries) {
-    const line = document.createElement("div");
-    line.className = "event-log-line";
-    line.dataset.level = entry.level;
-    const time = document.createElement("span");
-    time.className = "event-log-time";
-    time.textContent = entry.at;
-    const message = document.createElement("span");
-    message.className = "event-log-message";
-    message.textContent = entry.text;
-    line.append(time, message);
-    list.append(line);
+    list.append(createUiLogRow(entry));
   }
   list.scrollTop = list.scrollHeight;
 }
@@ -2312,12 +2347,22 @@ function pushUiLog(text) {
   const message = String(text ?? "").trim();
   if (!message) return;
   const at = new Date().toLocaleTimeString();
-  uiLog.entries.push({ at, text: message, level: uiLogLevel(message) });
+  const entry = { at, text: message, level: uiLogLevel(message) };
+  uiLog.entries.push(entry);
   if (uiLog.entries.length > UI_LOG_LIMIT) {
     uiLog.entries.splice(0, uiLog.entries.length - UI_LOG_LIMIT);
   }
   if (uiLog.open) {
-    renderUiLog();
+    const list = elements.eventLogList;
+    if (list) {
+      const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+      list.querySelector(".event-log-empty")?.remove();
+      list.append(createUiLogRow(entry));
+      while (list.children.length > UI_LOG_LIMIT) {
+        list.firstElementChild?.remove();
+      }
+      if (nearBottom) list.scrollTop = list.scrollHeight;
+    }
   } else {
     uiLog.hasUnread = true;
     refreshEventLogDot();
@@ -4765,7 +4810,9 @@ async function readBoardPrompt() {
     const text = await boardSend(promptGetCommand({ offset }), { quiet: true });
     const chunk = parsePromptChunk(text);
     if (!chunk) {
-      throw new Error(boardReply(text).error || t("boardCmdError"));
+      const err = boardReply(text).error || "";
+      if (offset === 0 && /\bprompt=empty\b/i.test(err)) return "";
+      throw new Error(err || t("boardCmdError"));
     }
     chunks.push(chunk);
     offset += chunk.hex.length / 2;
@@ -4777,7 +4824,7 @@ async function readBoardPrompt() {
 
 function updateBoardPromptCount() {
   if (!elements.boardPromptCount || !elements.boardPromptText) return;
-  const bytes = new TextEncoder().encode(elements.boardPromptText.value).length;
+  const bytes = new TextEncoder().encode(normalizePromptText(elements.boardPromptText.value)).length;
   elements.boardPromptCount.textContent = `${bytes} / 240`;
   elements.boardPromptCount.classList.toggle("is-over", bytes > 240);
 }
@@ -4792,7 +4839,10 @@ async function refreshBoardPromptStatus({ quiet = true } = {}) {
   if (!boardUsable() || state.features.prompt === false) return null;
   try {
     const text = await boardSend(PROMPT_QUERY_COMMAND, { quiet });
-    if (hideUnsupportedFeature("prompt", text)) return null;
+    if (hideUnsupportedFeature("prompt", text) || /unknown command/i.test(String(text || ""))) {
+      setFeature("prompt", false);
+      return null;
+    }
     const status = parsePromptStatus(text);
     if (status) setFeature("prompt", true);
     if (!status) {
@@ -4839,6 +4889,8 @@ async function saveBoardPrompt() {
       return;
     }
     await refreshBoardPromptStatus({ quiet: false });
+    agentPanel?.boardPromptChanged?.();
+    residentAgent?.invalidateBoardPrompt?.();
     boardStatus(elements.boardPromptStatus,
       `${t("boardPromptSaved")} · ${state.boardPromptBytes} ${t("boardPromptBytes")}`, "ok");
   } catch (error) {
@@ -4858,19 +4910,26 @@ async function clearBoardPrompt() {
     elements.boardPromptText.value = "";
     updateBoardPromptCount();
     boardPromptStatusText(0);
+    agentPanel?.boardPromptChanged?.();
+    residentAgent?.invalidateBoardPrompt?.();
   } catch (error) {
     boardStatus(elements.boardPromptStatus, error.message, "error");
   }
 }
 
 /* The assistant runtime asks for the instructions when a conversation starts;
- * a missing or unsupported board prompt must never block the assistant. */
+ * an empty or unsupported board prompt returns "", while transient transport
+ * errors propagate so the resident agent can retry on the next turn. */
 async function readBoardPromptForAgent() {
-  if (!boardUsable()) return "";
+  if (!boardUsable() || state.features.prompt === false) return "";
   try {
     return await readBoardPrompt();
-  } catch {
-    return "";
+  } catch (error) {
+    const message = String(error?.message || error || "");
+    if (/\bprompt=empty\b/i.test(message) || isUnsupportedReply(message) || /unknown command/i.test(message)) {
+      return "";
+    }
+    throw error;
   }
 }
 
@@ -4997,7 +5056,7 @@ function cardKey(card) {
 
 function loadCollapsedCards() {
   try {
-    const raw = JSON.parse(localStorage.getItem(COLLAPSED_CARDS_KEY) || "[]");
+    const raw = JSON.parse(safeStorageGet(COLLAPSED_CARDS_KEY) || "[]");
     return new Set(Array.isArray(raw) ? raw.map(String) : []);
   } catch {
     return new Set();
@@ -5229,7 +5288,7 @@ async function restoreAuthorizedDevice() {
     return;
   }
   try {
-    const lastDeviceId = localStorage.getItem(LAST_DEVICE_ID_KEY);
+    const lastDeviceId = safeStorageGet(LAST_DEVICE_ID_KEY);
     const devices = await bleTransport.getDevices(
       lastDeviceId ? [lastDeviceId] : [],
     );
@@ -6486,7 +6545,7 @@ async function connectOnce({ chooseDevice = false, reselectId = null, signal } =
       }
     }
     if (restoredAttempt && !signal?.aborted && !needsReselect) {
-      localStorage.removeItem(LAST_DEVICE_ID_KEY);
+      safeStorageRemove(LAST_DEVICE_ID_KEY);
       state.device = null;
       state.deviceRestored = false;
       appendLine(`[restore] ${t("authorizedDeviceFailed")}`);
@@ -6674,49 +6733,49 @@ function saveLog(view = state.logView) {
 }
 
 function loadPersisted() {
-  state.logView = localStorage.getItem("linkr-log-view") === "raw" ? "raw" : "reading";
+  state.logView = safeStorageGet("linkr-log-view") === "raw" ? "raw" : "reading";
   elements.logViewSelect.value = state.logView;
-  state.uartMode = normalizeUartMode(localStorage.getItem(UART_MODE_KEY));
+  state.uartMode = normalizeUartMode(safeStorageGet(UART_MODE_KEY));
   /* Desktop windows follow their own size by default; a native shell does
    * not, because its soft keyboard would otherwise reflow the target twice a
    * second. The switch itself is offered everywhere. */
-  const savedRemoteSize = localStorage.getItem(REMOTE_SIZE_KEY);
+  const savedRemoteSize = safeStorageGet(REMOTE_SIZE_KEY);
   state.remoteSizeSync = savedRemoteSize === null
     ? !handlesTerminalGeometryLocally()
     : savedRemoteSize === "1";
   renderUartMode();
-  const uart = localStorage.getItem("linkr-uart");
+  const uart = safeStorageGet("linkr-uart");
   if (uart) {
     elements.uartInput.value = uart;
   }
   syncBaudControls();
-  const enter = localStorage.getItem("linkr-enter");
+  const enter = safeStorageGet("linkr-enter");
   if (enter) {
     elements.enterSelect.value = enter;
   }
-  const chunk = localStorage.getItem("linkr-chunk");
+  const chunk = safeStorageGet("linkr-chunk");
   if (chunk) {
     elements.chunkInput.value = chunk;
   }
-  if (localStorage.getItem("linkr-echo") === "1") {
+  if (safeStorageGet("linkr-echo") === "1") {
     elements.localEchoInput.checked = true;
   }
   if (elements.remoteSizeInput) {
     elements.remoteSizeInput.checked = state.remoteSizeSync;
   }
 
-  if (localStorage.getItem("linkr-debug") === "1") {
+  if (safeStorageGet("linkr-debug") === "1") {
     elements.debugInput.checked = true;
   }
-  const fs = parseInt(localStorage.getItem("linkr-font"), 10);
+  const fs = parseInt(safeStorageGet("linkr-font"), 10);
   if (Number.isFinite(fs)) {
     state.fontSize = fs;
   }
-  const fontFamily = localStorage.getItem(FONT_FAMILY_KEY);
+  const fontFamily = safeStorageGet(FONT_FAMILY_KEY);
   state.fontFamily = TERMINAL_FONTS[fontFamily] ? fontFamily : "system";
   applyTerminalFont(state.fontFamily);
-  state.sidebarCollapsed = localStorage.getItem("linkr-sidebar") !== "open";
-  const savedHost = localStorage.getItem(WS_HOST_KEY);
+  state.sidebarCollapsed = safeStorageGet("linkr-sidebar") !== "open";
+  const savedHost = safeStorageGet(WS_HOST_KEY);
   if (savedHost && elements.wsHostInput) {
     elements.wsHostInput.value = savedHost;
   }
@@ -7276,7 +7335,9 @@ function bind() {
     observer.observe(elements.eventLogPanel);
   }
   document.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key !== "Escape" || !uiLog.open) return;
+    if (event.target?.closest?.(".xterm, #agentPanel, dialog[open], #mcpApproval:not([hidden])")) return;
     event.preventDefault();
     setEventLogOpen(false);
     elements.eventLogBtn.focus({ preventScroll: true });
@@ -7536,7 +7597,13 @@ function bind() {
       }
       const cmd = item.getAttribute("data-cmd");
       if (cmd) {
-        sendText(cmd).catch((error) => appendLine(`[error] ${error.message}`));
+        if (/<[^>]+>/.test(cmd)) {
+          if (!state.connected) return;
+          markTerminalBusy();
+          writeText(cmd).catch((error) => appendLine(`[error] ${error.message}`));
+        } else {
+          sendText(cmd).catch((error) => appendLine(`[error] ${error.message}`));
+        }
       }
     });
   }
@@ -7608,7 +7675,7 @@ function bind() {
     if (touch) {
       const dx = touch.clientX - drawerTouchStart.x;
       const dy = touch.clientY - drawerTouchStart.y;
-      if (dx > 72 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      if (dx < -72 && Math.abs(dx) > Math.abs(dy) * 1.2) {
         closeSidebar();
       }
     }
@@ -7621,6 +7688,13 @@ function bind() {
     // Escape may cancel a mobile/IME composition without leaving its editor.
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
+      if (
+        document.querySelector("dialog[open]") ||
+        document.querySelector("#mcpApproval:not([hidden])") ||
+        event.target?.closest?.(".select-panel, .bond-input")
+      ) {
+        return;
+      }
       if (
         usesSettingsDrawer() &&
         elements.appShell.classList.contains("sidebar-open")
@@ -7806,7 +7880,7 @@ function beeConnectionStatus() {
     deviceId: isLan ? (state.wsHost || "") : (state.deviceId || device?.id || ""),
     legacy: Boolean(state.legacy),
     management: capability,
-    savedDeviceId: localStorage.getItem(LAST_DEVICE_ID_KEY) || null,
+    savedDeviceId: safeStorageGet(LAST_DEVICE_ID_KEY) || null,
   };
 }
 
@@ -7892,7 +7966,7 @@ async function connectBee({ deviceId, name, signal } = {}) {
     }
     device = { id: found[0].deviceId, name: found[0].name };
   } else {
-    const saved = localStorage.getItem(LAST_DEVICE_ID_KEY);
+    const saved = safeStorageGet(LAST_DEVICE_ID_KEY);
     if (!saved) throw new Error("No Linkr Bee is saved in the app. Run scan_bee_devices first.");
     device = { id: saved, name: state.device?.name || "" };
   }
@@ -7911,7 +7985,7 @@ async function disconnectBee({ forget = false, signal } = {}) {
     await disconnect();
   }
   if (forget) {
-    localStorage.removeItem(LAST_DEVICE_ID_KEY);
+    safeStorageRemove(LAST_DEVICE_ID_KEY);
     state.device = null;
     state.deviceRestored = false;
     state.bleReselectId = null;
@@ -8033,12 +8107,25 @@ function initMcp() {
     getBridge: () => globalThis.LinkrMcp || null,
     storage,
     residentAgent,
+    listPrompts: async () => {
+      const runtime = await import("./agent_runtime.js");
+      const catalog = typeof runtime.builtinSkillCatalog === "function" ? await runtime.builtinSkillCatalog() : [];
+      return catalog.map((skill) => ({
+        name: skill.name,
+        description: `${skill.title}: ${skill.description}`,
+      }));
+    },
+    getPrompt: async (name) => {
+      const runtime = await import("./agent_runtime.js");
+      if (typeof runtime.loadBuiltinSkill !== "function") return null;
+      try { return await runtime.loadBuiltinSkill(name); }
+      catch { return null; }
+    },
     getDevice: () => agentPanel?.getDevice?.() || null,
     readLog: (options) => agentJournal.read(options),
     /* The accessory helpers are the app's own management-channel functions, so
      * an MCP change goes through the same read-back and redaction every other
      * host client uses. */
-    readBoardPrompt: readBoardPromptForAgent,
     accessory: {
       capability: accessoryCapability,
       command: accessoryCommand,
@@ -8085,12 +8172,12 @@ function init() {
     bindingAction: (action) => agentPanel.targetBinding(action),
     control: (command) => sendControl(command, { returnResponse: true, quiet: true }),
   });
-  setSettingsPage(localStorage.getItem("linkr-settings-page") || "connection");
+  setSettingsPage(safeStorageGet("linkr-settings-page") || "connection");
   initTerminal();
   applyTheme();
   applyLang();
   applySidebar();
-  if (localStorage.getItem(TRANSPORT_KEY) === "ws") {
+  if (safeStorageGet(TRANSPORT_KEY) === "ws") {
     setTransportMode("ws");
   }
   setConnected(false);
@@ -8118,6 +8205,7 @@ function init() {
     },
     button: $("agentButton"), getLang: () => lang,
     settings: agentSettings,
+    readBoardPrompt: readBoardPromptForAgent,
     bindingControl: command => sendControl(command, {returnResponse:true}),
     /* The assistant configures Linkr Bee itself over the encrypted management
      * channel. Approval happens in the panel, which owns the tool row and the

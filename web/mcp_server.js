@@ -613,11 +613,11 @@ function validateSchemaValue(schema, value, path) {
       for (const key of schema.required || []) {
         /* Object.hasOwn, not `in`: prototype names such as "constructor" must
          * not count as a caller-provided property. */
-        if (!Object.hasOwn(value, key) || value[key] === undefined) return `${path ? `${path}.` : ""}${key} is required`;
+        if (!Object.prototype.hasOwnProperty.call(value, key) || value[key] === undefined) return `${path ? `${path}.` : ""}${key} is required`;
       }
       for (const [key, child] of Object.entries(value)) {
         const childPath = path ? `${path}.${key}` : key;
-        if (!Object.hasOwn(properties, key)) {
+        if (!Object.prototype.hasOwnProperty.call(properties, key)) {
           if (schema.additionalProperties === false) return `Unknown argument: ${key}`;
           continue;
         }
@@ -755,6 +755,8 @@ function withAbort(promise, signal) {
 
 export function createMcpHost(deps = {}) {
   if (!isPlainObject(deps)) throw new Error("MCP host dependencies must be an object.");
+  const listPrompts = typeof deps.listPrompts === "function" ? deps.listPrompts : null;
+  const getPrompt = typeof deps.getPrompt === "function" ? deps.getPrompt : null;
   let config = loadConfig(deps.storage);
   let bridgeSnapshot = null;
   let lastError = null;
@@ -1931,7 +1933,10 @@ export function createMcpHost(deps = {}) {
       : MCP_PROTOCOL_VERSIONS[0];
     return {
       protocolVersion,
-      capabilities: { tools: { listChanged: false } },
+      capabilities: {
+        tools: { listChanged: false },
+        ...(listPrompts ? { prompts: { listChanged: false } } : {}),
+      },
       serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
       instructions: MCP_INSTRUCTIONS,
     };
@@ -1952,7 +1957,23 @@ export function createMcpHost(deps = {}) {
       case "resources/templates/list":
         return { resourceTemplates: [] };
       case "prompts/list":
-        return { prompts: [] };
+        return { prompts: listPrompts ? await listPrompts() : [] };
+      case "prompts/get": {
+        if (!isPlainObject(params) || typeof params.name !== "string" || !params.name.trim()) {
+          throw new RpcError(-32602, "prompts/get requires a non-empty string params.name");
+        }
+        if (!getPrompt) {
+          throw new RpcError(-32601, "Method not found: prompts/get");
+        }
+        const prompt = await getPrompt(params.name, params.arguments);
+        if (!prompt || typeof prompt.content !== "string") {
+          throw new RpcError(-32602, `Unknown prompt: ${params.name}`);
+        }
+        return {
+          description: prompt.description || "",
+          messages: [{ role: "user", content: { type: "text", text: prompt.content } }],
+        };
+      }
       case "logging/setLevel":
         return {};
       default:
@@ -1982,10 +2003,10 @@ export function createMcpHost(deps = {}) {
     /* Validate the envelope before deciding that this is a notification: a
      * request with neither a method nor an id is malformed, not a silent
      * notification. */
-    if (!Object.hasOwn(message, "method") || typeof message.method !== "string" || !message.method) {
+    if (!Object.prototype.hasOwnProperty.call(message, "method") || typeof message.method !== "string" || !message.method) {
       return { status: 400, body: rpcErrorBody(null, -32600, "Invalid Request: method is required") };
     }
-    const hasId = Object.hasOwn(message, "id");
+    const hasId = Object.prototype.hasOwnProperty.call(message, "id");
     if (hasId && !validJsonRpcId(message.id)) {
       return { status: 400, body: rpcErrorBody(null, -32600, "Invalid Request: id must be a string, number or null") };
     }
@@ -2039,7 +2060,7 @@ export function createMcpHost(deps = {}) {
       const id = isPlainObject(message) && validJsonRpcId(message.id) ? message.id : null;
       return { status: 200, body: JSON.stringify(a2aError(id, -32600, "Invalid Request")) };
     }
-    if (Object.hasOwn(message, "id") && !validJsonRpcId(message.id)) {
+    if (Object.prototype.hasOwnProperty.call(message, "id") && !validJsonRpcId(message.id)) {
       return { status: 200, body: JSON.stringify(a2aError(null, -32600, "Invalid Request: id must be a string, number or null")) };
     }
     const id = message.id ?? null;

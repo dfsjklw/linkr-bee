@@ -8,9 +8,12 @@
 .agent-user > b { margin-bottom: 4px; }
 .agent-assistant:not(.agent-process-entry) { padding-block: 8px; }
 .agent-empty { max-width: 34ch; margin: 32px auto; padding-inline: 12px; font-size: 13px; line-height: 1.7; }
+.agent-active-context { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px 0; }
+.agent-active-context[hidden] { display: none; }
+.agent-context-chip { padding: 2px 8px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--panel-2); color: var(--muted); font-size: 11px; line-height: 1.5; }
 .agent-console { padding: 6px 12px; font-size: 11px; }
 .agent-history { padding-inline: 12px; }
-.agent-history > summary { min-height: 32px; font-size: 12px; }
+.agent-history > summary { min-height: 36px; font-size: 12px; }
 
 .agent-activity { margin: 0 0 16px; min-width: 0; }
 .agent-activity > summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 6px 8px; border-radius: var(--control-radius); color: var(--muted); font-size: 12px; cursor: pointer; list-style: none; }
@@ -54,7 +57,7 @@
 .agent-awaiting-choice #agentJumpLatest { display: none; }
 .agent-queue-controls { padding: 6px 12px; background: var(--terminal); }
 .agent-queue-help { color: var(--muted); font-size: 11px; }
-.agent-queue-help > summary { cursor: pointer; min-height: 28px; }
+.agent-queue-help > summary { cursor: pointer; min-height: 36px; }
 .agent-queue-help p { padding-block: 4px; }
 .agent-queue-controls .agent-actions { gap: 6px; }
 .agent-queue-controls .agent-actions[hidden] { display: none; }
@@ -63,7 +66,12 @@
 @media (max-width: 600px) {
   .agent-messages { padding: 12px 10px; }
   .agent-form { padding: 8px; }
-  .agent-activity > summary { min-height: 44px; }
+}
+@media (pointer: coarse) {
+  .agent-activity > summary,
+  .agent-reasoning > summary,
+  .agent-history > summary,
+  .agent-queue-help > summary { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .agent-activity[data-state='running'] .agent-activity-mark { animation: none; }
