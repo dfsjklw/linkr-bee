@@ -54,7 +54,6 @@ export function createModelStream({ stream, checkSession, onEvent, maxRetries = 
                   timedOut = true;
                   attemptController.abort(new Error("Model stream timed out after inactivity."));
                 }, attemptIdleMs);
-                idleTimer.unref?.();
               }
             };
             try {

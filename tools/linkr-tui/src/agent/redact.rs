@@ -27,7 +27,9 @@ fn redact_curl_user(value: &str) -> String {
     while i < bytes.len() {
         let slice = &value[i..];
         let boundary_ok = i == 0
-            || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' && bytes[i - 1] != b'-';
+            || !bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'_'
+                && bytes[i - 1] != b'-';
         let flag = if boundary_ok && slice.starts_with("--user=") {
             Some("--user=")
         } else if boundary_ok && slice.starts_with("--user ") {

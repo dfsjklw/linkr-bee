@@ -2889,20 +2889,21 @@ html.soft-keyboard-open .terminal-card .terminal-keyboard {
 #agentButton[hidden] { display: none; }
 #agentButton {
   color: var(--text);
-  background: var(--surface-2, var(--surface));
+  background: var(--panel-2);
   border-color: var(--line);
   font-weight: 600;
   letter-spacing: 0;
 }
 #agentButton:hover {
-  border-color: var(--primary);
-  color: var(--primary);
-  background: var(--primary-fill);
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--panel-3);
 }
-#agentButton[aria-pressed="true"] {
-  color: var(--primary);
+#agentButton[aria-pressed="true"],
+#agentButton[aria-pressed="true"]:hover {
+  color: var(--accent-ink);
   background: var(--primary-fill);
-  border-color: var(--primary);
+  border-color: var(--primary-fill);
 }
 .terminal-workspace { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .agent-panel[hidden], .agent-terminal-peek[hidden] { display: none; }

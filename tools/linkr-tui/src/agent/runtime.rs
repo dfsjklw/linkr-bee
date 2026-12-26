@@ -934,7 +934,11 @@ fn request_body(config: &AgentConfig, messages: &[ChatMessage], stream: bool) ->
 }
 
 fn uses_max_completion_tokens(model: &str) -> bool {
-    let base = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let base = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
     base.starts_with("o1")
         || base.starts_with("o3")
         || base.starts_with("o4")
